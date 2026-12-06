@@ -2063,7 +2063,6 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     char *open_url = NULL;
     GSPGPU_FramebufferFormat old_fmt = gfxGetScreenFormat(GFX_TOP);
     bool old_3d = gfxIs3D();
-    int fmt_changed = 0;
     err[0] = 0;
     if (!c) { snprintf(err, errlen, "out of memory"); return -1; }
     LightLock_Init(&c->lock);
@@ -2222,9 +2221,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
                (unsigned long)(fr >> 10), (unsigned long)(__ctru_heap_size >> 10), (unsigned long)(linearSpaceFree() >> 10),
                (unsigned long)(c->cap_ahead >> 10), (unsigned long)(c->cap_past >> 10));
     }
-    /* top screen: double buffered, 2D, drawn by the GPU in RGB565 (matches decoded video) */
-    gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
-    fmt_changed = 1;
+    /* top screen: double buffered, 2D, drawn by the GPU */
+    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);   /* citro2d renders 8 bits per channel: no 565 banding or letterbox artifact */
     gfxSetDoubleBuffering(GFX_TOP, true);
     gfxSet3D(false);
     gfxSetWide(c->scr_w > TOP_W);
@@ -2237,11 +2235,11 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         C2D_Prepare();
     }
     /* (C2D_CreateScreenTarget is always 400 wide) */
-    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGB565, GPU_RB_DEPTH16);
+    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH16);
     if (!c->target) { snprintf(err, errlen, "GPU render target allocation failed"); goto out; }
     C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
         GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
-        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
         GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     if (C3D_TexInit(&c->stex, 512, 128, GPU_RGBA8)) {
         C3D_TexSetFilter(&c->stex, GPU_NEAREST, GPU_NEAREST);
@@ -2733,7 +2731,6 @@ out:
         gfxSetScreenFormat(GFX_TOP, old_fmt);
         gfxSetWide(false);
         gfxSet3D(old_3d);
-        if (fmt_changed) clear_top(TOP_W);
     }
     if (err[0]) { vp_log("error: %s", err); ret = -1; }
     return ret;
