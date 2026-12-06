@@ -31,7 +31,7 @@ jobs:
       - name: Playback helper sanitizer tests
         run: |
           set -eux
-          for test in video_watchdog avcc http_range sw_video; do
+          for test in video_watchdog avcc http_range sw_video cabac_armv6k_refill; do
             gcc -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie "test/test_$test.c" -lm -o "build/sanitized-$test"
             "build/sanitized-$test"
           done
@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euxo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl unzip xz-utils make gcc pkg-config
+          apt-get install -y --no-install-recommends ca-certificates curl unzip xz-utils make gcc pkg-config patch
           dkp-pacman -S --needed --noconfirm 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib 3ds-libjpeg-turbo 3ds-libpng
           /opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc --version
           dkp-pacman -Q > "$GITHUB_WORKSPACE/toolchain-versions.txt"
