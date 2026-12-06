@@ -14,6 +14,7 @@
 #include "vp.h"
 #include "net_retry.h"
 #include "http_range.h"
+#include "thread_cfg.h"
 
 #define RING_SIZE_N3DS (1536 * 1024)
 #define RING_SIZE_O3DS (768 * 1024)
@@ -34,6 +35,7 @@ typedef struct {
     int64_t drop;                 /* bytes to throw away: a resumed request the server answered from the start */
     long status;
     volatile int stop, done, headers, ranged;
+    int n3ds;
     int err;
     char errbuf[CURL_ERROR_SIZE];
 } vstream;
@@ -266,7 +268,10 @@ static int start_request(vstream *s, int64_t off)
     s->response_size = -1;
     s->status = 0;
     s->errbuf[0] = 0;
-    s->th = threadCreate(dl_thread, s, 48 * 1024, g_net_prio, -2, false);
+    ani_thread_cfg cfg = ani_thread_config(ANI_THREAD_NET, s->n3ds, 0, g_net_prio);
+    s->th = threadCreate(dl_thread, s, 48 * 1024, g_net_prio, cfg.core, false);
+    if (!s->th && cfg.fallback_core != cfg.core)
+        s->th = threadCreate(dl_thread, s, 48 * 1024, g_net_prio, cfg.fallback_core, false);
     if (!s->th) {
         s->err = CURLE_OUT_OF_MEMORY;
         s->done = s->headers = 1;
@@ -326,7 +331,8 @@ int pbnet_open(const char *url, void **handle, int64_t *size)
     if (!s) return -12;
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    s->ring_size = n3ds ? RING_SIZE_N3DS : RING_SIZE_O3DS;
+    s->n3ds = n3ds ? 1 : 0;
+    s->ring_size = s->n3ds ? RING_SIZE_N3DS : RING_SIZE_O3DS;
     s->ring = malloc(s->ring_size);
     if (!s->ring) { free(s); return -12; }
     s->url = strdup(url);

@@ -10,6 +10,7 @@
 #include <png.h>
 #include "img.h"
 #include "net.h"
+#include "thread_cfg.h"
 
 #define NENT 200
 #define NWORK 2
@@ -294,10 +295,11 @@ void img_init(void)
     APT_CheckNew3DS(&n3ds);
     g_o3ds = !n3ds;
     int nwork = n3ds ? NWORK : 1;
-    s32 wprio = n3ds ? prio + 1 : prio + 2;
+    ani_thread_cfg cfg = ani_thread_config(ANI_THREAD_IMG, n3ds ? 1 : 0, 0, prio);
     for (int i = 0; i < nwork; i++) {
-        g_th[i] = threadCreate(worker, NULL, 96 * 1024, wprio, n3ds ? 2 : -2, false);
-        if (!g_th[i]) g_th[i] = threadCreate(worker, NULL, 96 * 1024, wprio, -2, false);
+        g_th[i] = threadCreate(worker, NULL, 96 * 1024, cfg.prio, cfg.core, false);
+        if (!g_th[i] && cfg.fallback_core != cfg.core)
+            g_th[i] = threadCreate(worker, NULL, 96 * 1024, cfg.fallback_prio, cfg.fallback_core, false);
     }
     g_init = 1;
 }

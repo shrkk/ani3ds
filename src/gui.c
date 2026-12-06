@@ -20,6 +20,7 @@
 #include "net.h"
 #include "overlay.h"
 #include "quality_fit.h"
+#include "thread_cfg.h"
 #include "vp.h"
 
 int g_gui;
@@ -258,9 +259,10 @@ static void job_go(job_t *j)
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    s32 jprio = n3ds ? prio + 1 : prio + 2;
-    j->th = threadCreate(job_main, j, 96 * 1024, jprio, n3ds ? 2 : -2, false);
-    if (!j->th) j->th = threadCreate(job_main, j, 96 * 1024, jprio, -2, false);
+    ani_thread_cfg cfg = ani_thread_config(ANI_THREAD_JOB, n3ds ? 1 : 0, 0, prio);
+    j->th = threadCreate(job_main, j, 96 * 1024, cfg.prio, cfg.core, false);
+    if (!j->th && cfg.fallback_core != cfg.core)
+        j->th = threadCreate(job_main, j, 96 * 1024, cfg.fallback_prio, cfg.fallback_core, false);
     if (!j->th) { j->rc = -1; snprintf(j->err, sizeof j->err, "cannot start a thread"); j->done = 1; }
 }
 

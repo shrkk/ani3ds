@@ -21,6 +21,7 @@
 #include "playback_sync.h"
 #include "sw_video.h"
 #include "quality_fit.h"
+#include "thread_cfg.h"
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
 #include "libswresample/swresample.h"
@@ -2113,8 +2114,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     /* downloads below the display loop (and below SW decode on Old 3DS so TLS/demux
-     * doesn't preempt playback or steal Core 1's 30% audio slice) */
-    vp_net_set_priority(c->n3ds ? prio + 1 : prio + 2);
+     * doesn't preempt playback or steal Core 1's audio slice) */
+    vp_net_set_priority(ani_thread_config(ANI_THREAD_NET, c->n3ds, 0, prio).prio);
     av_log_set_level(vp_debug ? AV_LOG_VERBOSE : AV_LOG_ERROR);
     av_log_set_callback(vp_debug ? vp_av_log_cb : av_log_default_callback);
     u64 t_open = osGetTime();
@@ -2280,29 +2281,35 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         c->stex_ok = 1;
     }
 
-    if (c->n3ds) {
-        treader = threadCreate(reader_thread, c, 96 * 1024, prio + 1, -2, false);
-        tdec = threadCreate(decoder_thread, c, c->sw_ok ? 192 * 1024 : 96 * 1024, prio - 1, 2, false);
-        if (tdec) vp_log("decoder thread on core 2");
-        if (!tdec) {
-            tdec = threadCreate(decoder_thread, c, c->sw_ok ? 192 * 1024 : 96 * 1024,
-                                c->sw_ok ? prio + 1 : prio - 1, -2, false);
-            vp_log("decoder thread on app core (core 2 refused)");
+    {
+        ani_thread_cfg rcfg = ani_thread_config(ANI_THREAD_READER, c->n3ds, c->sw_ok, prio);
+        ani_thread_cfg dcfg = ani_thread_config(ANI_THREAD_DECODER, c->n3ds, c->sw_ok, prio);
+        ani_thread_cfg acfg = ani_thread_config(ANI_THREAD_AUDIO, c->n3ds, c->sw_ok, prio);
+
+        treader = threadCreate(reader_thread, c, 96 * 1024, rcfg.prio, rcfg.core, false);
+        if (treader && rcfg.core >= 0) vp_log("reader thread on core %d", rcfg.core);
+        else if (!treader && rcfg.fallback_core != rcfg.core) {
+            treader = threadCreate(reader_thread, c, 96 * 1024, rcfg.fallback_prio, rcfg.fallback_core, false);
+            if (treader) vp_log("reader thread on core 0 (core %d refused)", rcfg.core);
         }
+
+        size_t dec_stack = (!c->n3ds || c->sw_ok) ? 192 * 1024 : 96 * 1024;
+        tdec = threadCreate(decoder_thread, c, dec_stack, dcfg.prio, dcfg.core, false);
+        if (tdec) {
+            if (dcfg.core >= 0) vp_log("decoder thread on core %d", dcfg.core);
+            else vp_log("decoder thread on core 0 (SW)");
+        } else if (dcfg.fallback_core != dcfg.core) {
+            tdec = threadCreate(decoder_thread, c, dec_stack, dcfg.fallback_prio, dcfg.fallback_core, false);
+            if (tdec) vp_log("decoder thread on app core (core %d refused)", dcfg.core);
+        }
+
         if (c->aidx >= 0) {
-            taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, 2, false);
-            if (!taud) taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, -2, false);
-        } else c->audio_parked = 1;
-    } else {
-        /* Old 3DS: tdec runs on Core 0 at lower priority than main (prio + 1) so UI/input/GPU
-         * preempts SW decode; taud gets Core 1's 30% slice exclusively; treader stays on Core 0. */
-        treader = threadCreate(reader_thread, c, 96 * 1024, prio + 1, -2, false);
-        tdec = threadCreate(decoder_thread, c, 192 * 1024, prio + 1, -2, false);
-        if (tdec) vp_log("decoder thread on core 0 (SW)");
-        if (c->aidx >= 0) {
-            taud = threadCreate(audio_thread, c, 64 * 1024, prio - 1, 1, false);
-            if (taud) vp_log("audio thread on core 1");
-            else { taud = threadCreate(audio_thread, c, 64 * 1024, prio - 1, -2, false); vp_log("audio thread on core 0"); }
+            taud = threadCreate(audio_thread, c, 64 * 1024, acfg.prio, acfg.core, false);
+            if (taud && !c->n3ds) vp_log("audio thread on core %d", acfg.core);
+            else if (!taud && acfg.fallback_core != acfg.core) {
+                taud = threadCreate(audio_thread, c, 64 * 1024, acfg.fallback_prio, acfg.fallback_core, false);
+                if (taud && !c->n3ds) vp_log("audio thread on core 0");
+            }
         } else c->audio_parked = 1;
     }
     if (!treader || !tdec || (c->aidx >= 0 && !taud)) { snprintf(err, errlen, "cannot start threads"); goto stop; }
