@@ -1859,7 +1859,7 @@ static int gpu_draw(vp_ctx *c, int slot, double pts)
 static void clear_top(int scr_w)
 {
     _Static_assert(GSP_RGBA8_OES == 0 && GSP_BGR8_OES == 1 &&
-                   GSP_RGB565_OES == 2 && GSP_RGB5A1_OES == 3 && GSP_RGBA4_OES == 4,
+                   GSP_RGB565_OES == 2 && GSP_RGB5_A1_OES == 3 && GSP_RGBA4_OES == 4,
                    "GSPGPU_FramebufferFormat enum mismatch");
     size_t bytes = gpu_fb_clear_bytes(scr_w, TOP_H, gpu_gsp_fmt_bpp((int)gfxGetScreenFormat(GFX_TOP)));
     for (int i = 0; i < 2; i++) {
