@@ -31,7 +31,7 @@ jobs:
       - name: Playback helper sanitizer tests
         run: |
           set -eux
-          for test in video_watchdog avcc http_range; do
+          for test in video_watchdog avcc http_range sw_video; do
             gcc -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie "test/test_$test.c" -lm -o "build/sanitized-$test"
             "build/sanitized-$test"
           done

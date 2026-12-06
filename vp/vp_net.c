@@ -15,8 +15,9 @@
 #include "net_retry.h"
 #include "http_range.h"
 
-#define RING_SIZE   (1536 * 1024)
-#define SKIP_MAX    (384 * 1024)     /* forward seeks shorter than this just read ahead */
+#define RING_SIZE_N3DS (1536 * 1024)
+#define RING_SIZE_O3DS (768 * 1024)
+#define SKIP_MAX       (384 * 1024)     /* forward seeks shorter than this just read ahead */
 
 typedef struct {
     char *url;
@@ -24,6 +25,7 @@ typedef struct {
     LightLock lock;
     CondVar cv;                   /* signalled on any state change */
     u8 *ring;
+    size_t ring_size;
     size_t rpos, fill;
     int64_t pos;                  /* stream offset of ring read position */
     int64_t req_start;            /* offset the current request started at */
@@ -125,12 +127,12 @@ static size_t on_write(char *d, size_t sz, size_t n, void *u)
             s->drop -= k; done += k;
             continue;
         }
-        while (s->fill == RING_SIZE && !s->stop && !vp_net_should_abort())
+        while (s->fill == s->ring_size && !s->stop && !vp_net_should_abort())
             CondVar_WaitTimeout(&s->cv, &s->lock, 100 * 1000000LL);
         if (s->stop || vp_net_should_abort()) { LightLock_Unlock(&s->lock); return 0; }
-        size_t wpos = (s->rpos + s->fill) % RING_SIZE;
-        size_t room = RING_SIZE - s->fill;
-        size_t chunk = RING_SIZE - wpos;
+        size_t wpos = (s->rpos + s->fill) % s->ring_size;
+        size_t room = s->ring_size - s->fill;
+        size_t chunk = s->ring_size - wpos;
         if (chunk > room) chunk = room;
         if (chunk > total - done) chunk = total - done;
         memcpy(s->ring + wpos, d + done, chunk);
@@ -322,7 +324,10 @@ int pbnet_open(const char *url, void **handle, int64_t *size)
 {
     vstream *s = calloc(1, sizeof *s);
     if (!s) return -12;
-    s->ring = malloc(RING_SIZE);
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    s->ring_size = n3ds ? RING_SIZE_N3DS : RING_SIZE_O3DS;
+    s->ring = malloc(s->ring_size);
     if (!s->ring) { free(s); return -12; }
     s->url = strdup(url);
     if (!s->url) { free(s->ring); free(s); return -12; }
@@ -389,11 +394,11 @@ int pbnet_read(void *h, unsigned char *buf, int n)
         return err ? -5 : 0;
     }
     size_t take = (size_t)n < s->fill ? (size_t)n : s->fill;
-    size_t first = RING_SIZE - s->rpos;
+    size_t first = s->ring_size - s->rpos;
     if (first > take) first = take;
     memcpy(buf, s->ring + s->rpos, first);
     if (take > first) memcpy(buf + first, s->ring, take - first);
-    s->rpos = (s->rpos + take) % RING_SIZE;
+    s->rpos = (s->rpos + take) % s->ring_size;
     s->fill -= take;
     s->pos += take;
     CondVar_Broadcast(&s->cv);

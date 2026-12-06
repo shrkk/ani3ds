@@ -16,6 +16,7 @@
 #include "scrape.h"
 #include "net.h"
 #include "js.h"
+#include "quality_fit.h"
 
 /* ------------------------------------------------------------ small helpers */
 
@@ -706,7 +707,7 @@ int ani_subtitle_languages(const source_t *v, int n, subtitle_track_t *out, int 
 }
 
 /* best variant height that fits maxq in an HLS master playlist (same rules as the player's
- * hls_choose: H.264 only, <= maxq high, <= 1152 wide at 480p / 1920 at 720p) */
+ * hls_choose: H.264 only, <= maxq + 16 high, <= ani_max_width_for_height(maxq) wide) */
 static int master_fit(const char *m3u, int maxq, int *wout)
 {
     int best = -1, bw = 0, have_inf = 0, any = 0;
@@ -727,7 +728,7 @@ static int master_fit(const char *m3u, int maxq, int *wout)
             const char *r = strstr(inf, "RESOLUTION=");
             if (r) sscanf(r + 11, "%dx%d", &w, &h);
             if (!h) h = 1;   /* unknown size: the player decides */
-            if (h264 && h <= maxq && w <= (maxq > 480 ? 1920 : 1152) && h > best) { best = h; bw = w; }
+            if (h264 && ani_variant_fits(w, h, maxq) && h > best) { best = h; bw = w; }
         }
         l = *e ? e + 1 : e;
         if (*l == '\n') l++;
@@ -740,7 +741,8 @@ static int master_fit(const char *m3u, int maxq, int *wout)
 static int probe(source_t *s, int maxq, CURL *client)
 {
     if (!s->hls) return s->height == 0 ? 1 :
-                        s->height > maxq ? -1 : s->height;
+                        s->height > ani_max_height_slack(maxq) ? -1 : s->height;
+    if (s->master) return master_fit(s->master, maxq, &s->width);
     long st = 0;
     char e[200];
     size_t size = 0;
@@ -752,7 +754,7 @@ static int probe(source_t *s, int maxq, CURL *client)
         return -2;
     }
     int h = master_fit(m, maxq, &s->width);
-    if (h > 0 && size <= 65536) s->master = m;
+    if (size <= 65536) s->master = m;
     else free(m);
     return h;
 }
@@ -792,14 +794,14 @@ int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
                     !strcmp(v[j].origin, s->origin))
                     duplicate = 1;
             if (duplicate) { s->height = -3; continue; }
-            if (!s->hls && s->height > maxq) s->height = -1;
+            if (!s->hls && s->height > ani_max_height_slack(maxq)) s->height = -1;
             if (!s->height) {
                 if (probes == 8) { chosen = best >= 0 ? best : -2; goto done; }
                 s->height = probe(s, maxq, client);
                 probes++;
             }
             if (s->height == -1) { mirror = s; continue; }
-            if (s->height == maxq) { chosen = i; goto done; }
+            if (s->height >= maxq) { chosen = i; goto done; }
             if (s->height > 0) {
                 mirror = s;
                 if (best < 0 || s->height > v[best].height) best = i;
@@ -811,4 +813,10 @@ int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
 done:
     curl_easy_cleanup(client);
     return chosen;
+}
+
+void ani_pick_reset_rejected(source_t *v, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (v[i].height == -1) v[i].height = 0;
 }

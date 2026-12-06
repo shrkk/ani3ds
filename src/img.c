@@ -13,8 +13,10 @@
 
 #define NENT 200
 #define NWORK 2
-#define TEX_BUDGET (10u << 20)   /* GPU copies (linear memory) */
-#define RAW_BUDGET (3u << 20)    /* downloaded files kept in the heap for re-decoding */
+#define TEX_BUDGET_N3DS (10u << 20)   /* GPU copies (linear memory) */
+#define TEX_BUDGET_O3DS (6u << 20)
+#define RAW_BUDGET_N3DS (3u << 20)    /* downloaded files kept in the heap for re-decoding */
+#define RAW_BUDGET_O3DS (2u << 20)
 #define FADE_MS 180
 
 enum { E_EMPTY, E_IDLE, E_QUEUED, E_LOADING, E_DECODED, E_READY, E_FAILED };
@@ -41,10 +43,13 @@ static LightLock g_lock;
 static LightEvent g_work;
 static Thread g_th[NWORK];
 static volatile int g_quit, g_stop;
-static int g_on = 1, g_init, g_fade;
+static int g_on = 1, g_init, g_fade, g_o3ds;
 static u32 g_frame = 1000;
 static size_t g_tex, g_raw;
 static int g_new;
+
+static size_t tex_budget(void) { return g_o3ds ? TEX_BUDGET_O3DS : TEX_BUDGET_N3DS; }
+static size_t raw_budget_cap(void) { return g_o3ds ? RAW_BUDGET_O3DS : RAW_BUDGET_N3DS; }
 
 static u32 fnv(const char *s)
 {
@@ -64,7 +69,8 @@ static void sized_url(const char *u, int kind, char *out, size_t cap)
         if (e) { snprintf(rest, sizeof rest, "%s", e); snprintf(s, cap - (s - out), "small%s", rest); }
     } else if ((p = strstr(out, "image.tmdb.org/t/p/"))) {
         char *s = p + strlen("image.tmdb.org/t/p/"), *e = strchr(s, '/');
-        if (e) { snprintf(rest, sizeof rest, "%s", e); snprintf(s, cap - (s - out), "%s%s", kind == IMG_STILL ? "w300" : kind == IMG_BACKDROP ? "w780" : "w500", rest); }
+        const char *sz = kind == IMG_STILL ? "w300" : kind == IMG_BACKDROP ? (g_o3ds ? "w500" : "w780") : "w500";
+        if (e) { snprintf(rest, sizeof rest, "%s", e); snprintf(s, cap - (s - out), "%s%s", sz, rest); }
     }
 }
 
@@ -72,8 +78,8 @@ static void kind_max(int kind, int *mw, int *mh)
 {
     switch (kind) {
     case IMG_COVER: *mw = 128; *mh = 192; break;
-    case IMG_BACKDROP: *mw = 800; *mh = 480; break;
-    case IMG_COVER_BG: *mw = 512; *mh = 768; break;
+    case IMG_BACKDROP: *mw = g_o3ds ? 512 : 800; *mh = g_o3ds ? 256 : 480; break;
+    case IMG_COVER_BG: *mw = g_o3ds ? 256 : 512; *mh = g_o3ds ? 512 : 768; break;
     default: *mw = 256; *mh = 128; break;
     }
 }
@@ -286,6 +292,7 @@ void img_init(void)
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
+    g_o3ds = !n3ds;
     for (int i = 0; i < NWORK; i++) {
         g_th[i] = threadCreate(worker, NULL, 96 * 1024, prio + 1, n3ds ? 2 : -2, false);
         if (!g_th[i]) g_th[i] = threadCreate(worker, NULL, 96 * 1024, prio + 1, -2, false);
@@ -412,7 +419,7 @@ int img_poll(void)
             n++;
         }
     }
-    while (g_tex > TEX_BUDGET) {   /* GPU copies not drawn in the last frames, oldest first */
+    while (g_tex > tex_budget()) {   /* GPU copies not drawn in the last frames, oldest first */
         ent_t *o = NULL;
         for (int i = 0; i < NENT; i++) {
             ent_t *e = &g_e[i];
@@ -423,7 +430,7 @@ int img_poll(void)
         g_tex -= (size_t)o->tw * o->th * 4;
         o->state = E_IDLE;
     }
-    raw_budget(RAW_BUDGET);
+    raw_budget(raw_budget_cap());
     LightLock_Unlock(&g_lock);
     return n;
 }

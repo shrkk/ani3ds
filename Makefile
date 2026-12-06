@@ -1,4 +1,4 @@
-# ani3ds (ani-cli for New 3DS) -> build/ani3ds.{3dsx,cia}
+# ani3ds (ani-cli for 3DS) -> build/ani3ds.{3dsx,cia}
 # `make linux-test` builds the scraper test for the host.
 DEVKITPRO ?= /opt/devkitpro
 PREFIX    := $(DEVKITPRO)/devkitARM/bin/arm-none-eabi-
@@ -36,7 +36,7 @@ $(OUT)/romfs/ca-bundle: $(CABUNDLE)
 	cp $< $@
 
 $(OUT)/ani3ds.smdh: 3ds/icon.png
-	$(TOOLS)/smdhtool --create "ani3ds" "ani-cli for the New 3DS" "ani3ds" $< $@
+	$(TOOLS)/smdhtool --create "ani3ds" "ani-cli for the 3DS" "ani3ds" $< $@
 
 $(OUT)/ani3ds.bnr: 3ds/banner.png 3ds/silence.wav
 	$(BANNERTOOL) makebanner -i 3ds/banner.png -a 3ds/silence.wav -o $@
@@ -47,15 +47,23 @@ $(OUT)/ani3ds.3dsx: $(OUT)/ani3ds.elf $(OUT)/ani3ds.smdh $(OUT)/romfs/ca-bundle
 $(OUT)/ani3ds.cia: $(OUT)/ani3ds.elf $(OUT)/ani3ds.smdh $(OUT)/ani3ds.bnr $(OUT)/romfs/ca-bundle 3ds/ani3ds.rsf
 	cd $(OUT) && $(MAKEROM) -f cia -elf ani3ds.elf -rsf ../3ds/ani3ds.rsf -icon ani3ds.smdh -banner ani3ds.bnr -o ani3ds.cia
 
+comma := ,
+HOST_UNAME := $(shell uname -s)
+HOST_GC_FLAGS := $(if $(filter Darwin,$(HOST_UNAME)),-Wl$(comma)-dead_strip,-Wl$(comma)--gc-sections)
+
 linux-test:
 	@mkdir -p $(OUT)
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/t test/test_linux.c src/net.c src/js.c src/scrape.c src/subs.c -lcurl -lpthread
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/th test/test_home.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/ts test/test_search.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
 	gcc -O1 -g -Wall -o $(OUT)/net-retry-test test/test_net_retry.c
-	gcc -O1 -g -Wall -ffunction-sections -fdata-sections -Isrc -Wl,--gc-sections -o $(OUT)/source-pick-test test/test_source_pick.c src/scrape.c -lcurl
+	gcc -O1 -g -Wall -ffunction-sections -fdata-sections -Isrc $(HOST_GC_FLAGS) -o $(OUT)/source-pick-test test/test_source_pick.c src/scrape.c -lcurl
 	$(OUT)/net-retry-test
 	$(OUT)/source-pick-test
+	gcc -O1 -g -Wall -ffunction-sections -fdata-sections -Isrc $(HOST_GC_FLAGS) -o $(OUT)/o3ds-quality-test test/test_o3ds_quality.c src/scrape.c -lcurl
+	$(OUT)/o3ds-quality-test
+	gcc -O1 -g -Wall -Wextra -Isrc -Ivp -o $(OUT)/sw-video-test test/test_sw_video.c
+	$(OUT)/sw-video-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/video-watchdog-test test/test_video_watchdog.c -lm
 	$(OUT)/video-watchdog-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/playback-sync-test test/test_playback_sync.c -lm

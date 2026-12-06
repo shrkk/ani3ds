@@ -70,16 +70,21 @@ static const u32 *glyph_hi(unsigned char ch)
     return g_hi[ch];
 }
 
-/* Cache the coverage of repeated glyphs at a size. Resizing should scale
- * each distinct glyph once, even when the current cue wraps across lines. */
+/* Cache the coverage of repeated glyphs for the active size only (64 KB vs 704 KB static .bss). */
 static const u8 *glyph_coverage(unsigned char ch, int gs)
 {
     enum { MIN_GLYPH = 8 * OVERLAY_MIN_PCT / 100, MAX_GLYPH = 8 * MAX_PCT / 100 };
-    static u8 coverage[MAX_GLYPH - MIN_GLYPH + 1][256][MAX_GLYPH * MAX_GLYPH];
-    static u8 ready[MAX_GLYPH - MIN_GLYPH + 1][256];
-    int size_index = gs - MIN_GLYPH;
-    u8 *glyph = coverage[size_index][ch];
-    if (ready[size_index][ch]) return glyph;
+    static u8 coverage[256][MAX_GLYPH * MAX_GLYPH];
+    static u8 ready[256];
+    static int cached_gs;
+    if (gs < MIN_GLYPH) gs = MIN_GLYPH;
+    if (gs > MAX_GLYPH) gs = MAX_GLYPH;
+    if (cached_gs != gs) {
+        memset(ready, 0, sizeof ready);
+        cached_gs = gs;
+    }
+    u8 *glyph = coverage[ch];
+    if (ready[ch]) return glyph;
 
     if (gs == 8) {
         const u8 *g = default_font_bin + ch * 8;
@@ -99,7 +104,7 @@ static const u8 *glyph_coverage(unsigned char ch, int gs)
             }
         }
     }
-    ready[size_index][ch] = 1;
+    ready[ch] = 1;
     return glyph;
 }
 

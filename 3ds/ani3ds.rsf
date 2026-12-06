@@ -42,7 +42,7 @@ AccessControlInfo:
   MemoryType                    : Application # Application/System/Base
   SystemMode                    : 64MB # 64MB(Default)/96MB/80MB/72MB/32MB
   IdealProcessor                : 0
-  AffinityMask                  : 1
+  AffinityMask                  : 3
   Priority                      : 16
   MaxCpu                        : 0xFF
   HandleTableSize               : 0x200
@@ -116,6 +116,7 @@ AccessControlInfo:
    - ptm:u
    - soc:U
    - ssl:C
+   - y2r:u
 
 SystemControlInfo:
   SaveDataSize: 0KB # Change if the app uses savedata
@@ -127,6 +128,7 @@ SystemControlInfo:
   # <module name>:<module titleid>
   Dependency: 
     ac: 0x0004013000002402
+    camera: 0x0004013000001602
     cfg: 0x0004013000001702
     dsp: 0x0004013000001a02
     gsp: 0x0004013000001c02

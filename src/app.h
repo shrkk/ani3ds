@@ -5,8 +5,12 @@
 #include <stddef.h>
 #include "scrape.h"
 
-#define VERSION "0.3.3"
+#define VERSION "0.4.0"
 #define HIST_MAX 40
+
+/* detected hardware capabilities (main3ds.c) */
+extern int g_n3ds;          /* 1 = New 3DS / New 2DS XL, 0 = Old 3DS / Old 2DS */
+extern int g_is_2ds;        /* 1 = Old 2DS or New 2DS XL (400px-only top LCD, no wide mode) */
 
 /* key: "al:<anilist>:<miruro id>", "mi:<miruro id>", or a 0.1.x hianime slug */
 typedef struct { char key[160]; char title[200]; char ep[16]; char cover[160]; double pos; } hist_t;

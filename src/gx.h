@@ -14,6 +14,7 @@
 #define RGBA(rgb, a) C2D_Color32(((rgb) >> 16) & 255, ((rgb) >> 8) & 255, (rgb) & 255, (a))
 #define RGB(rgb) RGBA(rgb, 255)
 
+void gx_set_allow_wide(int allow);
 void gx_set_wide(int on);   /* top screen 800 px wide (drawn in 400 px coordinates, twice the detail across) */
 int gx_init(void);          /* 0 ok */
 void gx_fini(void);

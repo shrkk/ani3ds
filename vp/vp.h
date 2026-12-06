@@ -1,7 +1,8 @@
 #ifndef VP_H
 #define VP_H
-/* PlayerBox video player for New 3DS: HLS / MP4 (H.264 + AAC/MP3/Opus),
- * hardware H.264 decoding (MVD), fullscreen on the top screen. */
+/* Video player for 3DS: HLS / MP4 (H.264 + AAC/MP3/Opus),
+ * hardware H.264 decoding (MVD on New 3DS) or software FFmpeg + Y2R (Old 3DS),
+ * fullscreen on the top screen. */
 #include <3ds/types.h>
 
 typedef struct { volatile u64 bytes; volatile int opens, seeks, waiting; } vp_net_stats_t;
@@ -28,6 +29,7 @@ typedef struct {
     double net_kbps;
     int fps_drawn, fps_new, fps_dec;   /* last second: frames drawn, of them a changed picture, decoded */
     double seek_to;              /* L/R presses being added up: where it will jump (< 0: none) */
+    int sw_dec;                  /* 1 = software video decode (Old 3DS / .3dsx fallback) */
 } vp_state;
 
 typedef struct {

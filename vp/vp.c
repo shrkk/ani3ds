@@ -1,8 +1,8 @@
 /*
  * Video player core. Threads:
  *   reader  - av_read_frame() into per-stream packet queues (network bound)
- *   decoder - MVD hardware H.264 into a small ring of screen-sized frames,
- *             audio decode into NDSP wave buffers (runs on core 2 on New 3DS)
+ *   decoder - MVD hardware H.264 (New 3DS) or FFmpeg SW H.264 + Y2R (Old 3DS / .3dsx)
+ *             into a small ring of screen-sized frames; audio decode into NDSP wave buffers
  *   main    - picks the frame due at the audio clock, draws the top screen,
  *             handles buttons (A pause, B back, LEFT/RIGHT seek 10 s)
  */
@@ -19,6 +19,8 @@
 #include "audio_prebuffer.h"
 #include "h264_access.h"
 #include "playback_sync.h"
+#include "sw_video.h"
+#include "quality_fit.h"
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
 #include "libswresample/swresample.h"
@@ -37,6 +39,8 @@
 #define BUF_FRAMES 2048         /* stereo s16 frames per wave buffer */
 #define PKT_OVERHEAD 256        /* heap per queued packet besides its data: AVPacket, buffer refs, padding, node */
 #define MEM_RESERVE (16u << 20) /* heap left free while buffering: ffmpeg/hls, download rings, fragmentation */
+#define MEM_RESERVE_O3DS (14u << 20)
+#define O3DS_PKT_BUDGET (8u << 20)
 #define MEM_MIN (4u << 20)      /* smallest buffer budget */
 #define AUD_CH 0
 
@@ -95,8 +99,17 @@ typedef struct {
     double start_time;
 
     /* video */
+    int n3ds;
     AVCodecParameters *vpar;
     int mvd_ok, mvd_first, need_key;
+    int sw_ok, sw_reset, sw_eof_sent, sw_base_skip_loop;
+    AVCodecContext *vctx;
+    AVFrame *vframe;
+    sw_video_geom sw_geom;
+    u8 *sw_yuv; size_t sw_yuv_cap;
+    int y2r_ok;
+    Handle y2r_event;
+    int nread, low_heap;
     int pw, ph;                 /* padded coded size */
     int ow, oh;                 /* MVD output size */
     int vis_w, vis_h, ox, oy;   /* visible area on screen */
@@ -322,7 +335,8 @@ static char *hls_choose(const char *url)
             int bad = strstr(codecs, "hvc1") || strstr(codecs, "hev1") || strstr(codecs, "av01") || strstr(codecs, "vp09") || strstr(codecs, "dvh");
             if (h264 && !bad) {
                 /* prefer the largest variant up to vp_max_h; otherwise the smallest one */
-                int score = (h && h <= vp_max_h && w <= (vp_max_h > 480 ? 1920 : 1152)) ? 100000 + h : (h ? 50000 - h : 1000 + bw / 1000);
+                int fits = !h || ani_variant_fits(w, h, vp_max_h);
+                int score = (h && fits) ? 100000 + h : (h ? 50000 - h : 1000 + bw / 1000);
                 if (score > best_score || (score == best_score && bw > best_bw)) {
                     best_score = score; best_bw = bw;
                     snprintf(best_uri, sizeof best_uri, "%s", line);
@@ -601,24 +615,93 @@ static Result mvd_init_bounded(vp_ctx *c, u32 need)
     return c->mvd_init_result;
 }
 
-static int video_setup(vp_ctx *c)
+static int init_h264_bitstream_info(vp_ctx *c)
 {
-    int w = c->vpar->width, h = c->vpar->height;
-    if (w <= 0 || h <= 0 || w > 1920 || h > 720) return -1;
-    c->pw = round_up16(w); c->ph = round_up16(h);
-    /* citro2d draws in 400x240 coordinates on the top screen also in wide mode (the 800 px
-     * target just has twice the pixels across), so the layout is the same in both */
-    double s = fmin((double)TOP_W / w, (double)TOP_H / h);
-    c->vis_w = (int)(w * s) & ~1; c->vis_h = (int)(h * s) & ~1;
-    if (c->vis_w > TOP_W) c->vis_w = TOP_W;
-    if (c->vis_h > TOP_H) c->vis_h = TOP_H;
-    c->ox = (TOP_W - c->vis_w) / 2; c->oy = (TOP_H - c->vis_h) / 2;
+    c->need_key = 1;
+    c->avcc = c->vpar->extradata && c->vpar->extradata_size > 0 && c->vpar->extradata[0] == 1;
+    if (c->avcc && !avcc_config_valid(c->vpar->extradata, (size_t)c->vpar->extradata_size)) {
+        vp_log("invalid AVC configuration");
+        return -1;
+    }
+    c->nal_len = c->avcc ? (c->vpar->extradata[4] & 3) + 1 : 0;
+    if (c->avcc) {
+        const u8 *ex = c->vpar->extradata;
+        size_t off = 6, len;
+        const u8 *nal;
+        unsigned sps = ex[5] & 31;
+        for (unsigned i = 0; i < sps; i++)
+            avcc_next_nal(ex, c->vpar->extradata_size, &off, 2, &nal, &len);
+        c->avcc_has_parameters = sps && ex[off];
+    }
+    return 0;
+}
+
+static int video_setup_textures(vp_ctx *c, int max_slots, size_t frame_bytes, int pad_bytes)
+{
+    c->ntx = c->nty = 1;
+    c->tx[0] = c->ty[0] = 0;
+    for (c->tw[0] = 8; c->tw[0] < c->src_w; c->tw[0] <<= 1) ;
+    for (c->th[0] = 8; c->th[0] < c->src_h; c->th[0] <<= 1) ;
+    c->nslot = 0;
+    for (int i = 0; i < max_slots && i < VRING; i++) {
+        c->ring[i] = linearAlloc(frame_bytes + (size_t)pad_bytes);
+        if (!c->ring[i]) break;
+        c->nslot++;
+    }
+    c->stage = c->tw[0] != c->src_w ? linearAlloc((size_t)c->tw[0] * c->src_h * 2) : NULL;
+    if (c->tw[0] != c->src_w && !c->stage) { vp_log("no linear memory for the tile buffer"); return -1; }
+    {
+        int n = 0;
+        for (int a = 0; a < c->nty; a++)
+            for (int b = 0; b < c->ntx; b++, n++) {
+                C3D_Tex *t = &c->rtex[n];
+                if (!C3D_TexInit(t, c->tw[b], c->th[a], GPU_RGB565)) { vp_log("no linear memory for the picture"); return -1; }
+                C3D_TexSetFilter(t, GPU_LINEAR, GPU_LINEAR);
+                C3D_TexSetWrap(t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+            }
+    }
+    if (c->nslot < 3) { vp_log("no memory for frames (%d slots, linear free %lu KB)", c->nslot, linearSpaceFree() / 1024); return -1; }
+    {   /* what of each tile is picture (the rest is padding) */
+        int w = c->pic_w, h = c->pic_h, n = 0;
+        for (int a = 0; a < c->nty; a++)
+            for (int b = 0; b < c->ntx; b++, n++) {
+                int uw = w - c->tx[b], uh = h - c->ty[a];
+                if (uw > c->tw[b]) uw = c->tw[b];
+                if (uh > c->th[a]) uh = c->th[a];
+                if (uw < 0) uw = 0;
+                if (uh < 0) uh = 0;
+                Tex3DS_SubTexture *st = &c->rsub[n];
+                st->width = uw; st->height = uh;
+                st->left = 0; st->top = 1.0f;
+                st->right = (float)uw / c->tw[b];
+                st->bottom = 1.0f - (float)uh / c->th[a];
+            }
+    }
+    return 0;
+}
+
+static void free_video_buffers(vp_ctx *c)
+{
+    for (unsigned i = 0; i < 2; i++) {
+        if (c->mvd_render_buffer[i]) { linearFree(c->mvd_render_buffer[i]); c->mvd_render_buffer[i] = NULL; }
+    }
+    for (int i = 0; i < VRING; i++) {
+        if (c->ring[i]) { linearFree(c->ring[i]); c->ring[i] = NULL; }
+    }
+    if (c->stage) { linearFree(c->stage); c->stage = NULL; }
+    for (int n = 0; n < c->ntx * c->nty; n++) {
+        if (c->rtex[n].data) { C3D_TexDelete(&c->rtex[n]); memset(&c->rtex[n], 0, sizeof c->rtex[n]); }
+    }
+    c->nslot = 0;
+    c->ntx = c->nty = 0;
+}
+
+static int video_setup_mvd(vp_ctx *c, int w, int h)
+{
     /* MVD's output is at most 1024 x 480. Its scaler drops whole lines (stair steps, rows one step
      * above black in dark scenes when it shrinks a lot), so up to that size it decodes at full size
      * and the GPU scales, with filtering. Larger video is shrunk by MVD first, to exactly half
-     * where possible: half size is far cheaper for MVD than odd factors (busy 3D 720p took 42-45 ms
-     * a frame at 1024x576 or 864x480, too slow for 30 fps, but 34-36 ms at 640x352, with no frames
-     * left out). The GPU's averaging hides the lines MVD drops; 800 px mode stretches 640 a little. */
+     * where possible. */
     if (c->pw > 1024 || c->ph > 480) {
         double f = fmin(640.0 / c->pw, 360.0 / c->ph);   /* 1280x720 -> 640x352 */
         c->ow = (((int)(c->pw * f)) + 15) & ~15;
@@ -635,10 +718,6 @@ static int video_setup(vp_ctx *c)
         vp_log("unsupported video geometry"); return -1;
     }
 
-    /* MVD's work buffer must hold every reference frame the stream may use, and the mvd module
-     * does not check it. Size it like MVDSTD:CalculateWorkBufSize does with a
-     * level: frame = macroblocks * 384 bytes, refs = the level's DPB limit / macroblocks (max 16),
-     * (refs + 1) frames, plus 1/6, plus a safety margin. Unknown or high levels count as 4.2. */
     int mbs = (c->pw / 16) * (c->ph / 16), lvl = c->vpar->level;
     int dpb = lvl > 0 && lvl <= 30 ? 8100 : lvl == 31 ? 18000 : lvl == 32 ? 20480 :
               (lvl == 40 || lvl == 41) ? 32768 : 34816;
@@ -648,88 +727,132 @@ static int video_setup(vp_ctx *c)
     vp_log("mvd work buffer %lu KB (level %d, %d refs, linear free %lu KB)", (unsigned long)(need >> 10), lvl, refs,
            (unsigned long)(linearSpaceFree() >> 10));
     Result r = mvd_init_bounded(c, need);
-    /* Never initialize MVD with less than its calculated requirement. */
-    if (r) { vp_log("mvdstdInit failed: %08lx (needed %lu KB, linear free %lu KB)", r, (unsigned long)(need >> 10),
-                    linearSpaceFree() / 1024); return -1; }
+    if (r) {
+        vp_log("mvdstdInit failed: %08lx (needed %lu KB, linear free %lu KB)", r, (unsigned long)(need >> 10),
+               linearSpaceFree() / 1024);
+        return -1;
+    }
     c->mvd_ok = 1;
     c->src_w = c->ow; c->src_h = c->oh;
-    c->ntx = c->nty = 1;
-    c->tx[0] = c->ty[0] = 0;
-    for (c->tw[0] = 8; c->tw[0] < c->ow; c->tw[0] <<= 1) ;
-    for (c->th[0] = 8; c->th[0] < c->oh; c->th[0] <<= 1) ;
-    c->nslot = 0;
     size_t frame_bytes = (size_t)c->ow * c->oh * 2;
     for (unsigned i = 0; i < 2; i++) {
         c->mvd_render_buffer[i] = linearAlloc(frame_bytes + 4096);
         if (!c->mvd_render_buffer[i]) {
             vp_log("no linear memory for MVD render buffers");
+            mvdstdExit(); c->mvd_ok = 0;
+            free_video_buffers(c);
             return -1;
         }
     }
-    /* frames in linear memory: MVD decodes straight into the next free one and the GPU's transfer
-     * engine reads them (+4 KB: a tile transfer may read a little past the last row) */
-    for (int i = 0; i < VRING; i++) {
-        c->ring[i] = linearAlloc(frame_bytes + 4096);
-        if (!c->ring[i]) break;
-        c->nslot++;
+    if (video_setup_textures(c, VRING, frame_bytes, 4096) < 0) {
+        mvdstdExit(); c->mvd_ok = 0;
+        free_video_buffers(c);
+        return -1;
     }
     c->mvd_out = (u8 *)c->ring[0];
-    c->stage = c->tw[0] != c->ow ? linearAlloc(c->tw[0] * c->oh * 2) : NULL;
-    if (c->tw[0] != c->ow && !c->stage) { vp_log("no linear memory for the tile buffer"); return -1; }
-    {
-        int n = 0;
-        for (int a = 0; a < c->nty; a++)
-            for (int b = 0; b < c->ntx; b++, n++) {
-                C3D_Tex *t = &c->rtex[n];
-                if (!C3D_TexInit(t, c->tw[b], c->th[a], GPU_RGB565)) { vp_log("no linear memory for the picture"); return -1; }
-                C3D_TexSetFilter(t, GPU_LINEAR, GPU_LINEAR);
-                C3D_TexSetWrap(t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-            }
-    }
-    if (c->nslot < 3) { vp_log("no memory for frames (%d slots, linear free %lu KB)", c->nslot, linearSpaceFree() / 1024); return -1; }
-    {   /* what of each tile is picture (the rest is the 16px padding) */
-        int w = c->pic_w, h = c->pic_h, n = 0;
-        for (int a = 0; a < c->nty; a++)
-            for (int b = 0; b < c->ntx; b++, n++) {
-                int uw = w - c->tx[b], uh = h - c->ty[a];
-                if (uw > c->tw[b]) uw = c->tw[b];
-                if (uh > c->th[a]) uh = c->th[a];
-                if (uw < 0) uw = 0;
-                if (uh < 0) uh = 0;
-                Tex3DS_SubTexture *st = &c->rsub[n];
-                st->width = uw; st->height = uh;
-                st->left = 0; st->top = 1.0f;
-                st->right = (float)uw / c->tw[b];
-                st->bottom = 1.0f - (float)uh / c->th[a];
-            }
-    }
     mvdstdGenerateDefaultConfig(&c->cfg, c->pw, c->ph, c->ow, c->oh, NULL, NULL, NULL);
     c->mvd_first = 1;
-    c->need_key = 1;
-    c->avcc = c->vpar->extradata && c->vpar->extradata_size > 0 && c->vpar->extradata[0] == 1;
-    if (c->avcc && !avcc_config_valid(c->vpar->extradata, (size_t)c->vpar->extradata_size)) {
-        vp_log("invalid AVC configuration"); return -1;
-    }
-    c->nal_len = c->avcc ? (c->vpar->extradata[4] & 3) + 1 : 0;
-    if (c->avcc) {
-        const u8 *ex = c->vpar->extradata;
-        size_t off = 6, len;
-        const u8 *nal;
-        unsigned sps = ex[5] & 31;
-        for (unsigned i = 0; i < sps; i++)
-            avcc_next_nal(ex, c->vpar->extradata_size, &off, 2, &nal, &len);
-        c->avcc_has_parameters = sps && ex[off];
-    }
     vp_log("video %dx%d -> %dx%d on screen (mvd out %dx%d, %dx%d tiles, %d slots, %s)", w, h, c->vis_w, c->vis_h, c->ow, c->oh,
            c->ntx, c->nty, c->nslot, c->avcc ? "mp4/avcC" : "annex-b");
     return 0;
+}
+
+static int video_setup_sw(vp_ctx *c, int w, int h, AVStream *st)
+{
+    if (sw_video_compute_geom(w, h, c->n3ds, &c->sw_geom) < 0) {
+        vp_log("unsupported software video geometry %dx%d", w, h);
+        return -1;
+    }
+    const AVCodec *vc = avcodec_find_decoder(c->vpar->codec_id);
+    if (!vc) { vp_log("H.264 software decoder not built"); return -1; }
+    c->vctx = avcodec_alloc_context3(vc);
+    if (!c->vctx) return -1;
+    c->vctx->pkt_timebase = st->time_base;
+    if (avcodec_parameters_to_context(c->vctx, c->vpar) < 0) {
+        avcodec_free_context(&c->vctx);
+        return -1;
+    }
+    c->vctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    c->sw_base_skip_loop = !c->n3ds ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    c->vctx->skip_loop_filter = c->sw_base_skip_loop;
+    c->vctx->thread_count = 1;
+    if (avcodec_open2(c->vctx, vc, NULL) < 0) {
+        avcodec_free_context(&c->vctx);
+        vp_log("avcodec_open2 failed for video");
+        return -1;
+    }
+    c->vframe = av_frame_alloc();
+    if (!c->vframe) {
+        avcodec_free_context(&c->vctx);
+        return -1;
+    }
+    c->pic_w = c->sw_geom.pic_w;
+    c->pic_h = c->sw_geom.pic_h;
+    c->src_w = c->sw_geom.src_w;
+    c->src_h = c->sw_geom.src_h;
+    c->ow = c->src_w;
+    c->oh = c->src_h;
+
+    if (R_SUCCEEDED(y2rInit())) {
+        Y2RU_StopConversion();
+        if (R_SUCCEEDED(Y2RU_SetTransferEndInterrupt(true)) &&
+            R_SUCCEEDED(Y2RU_GetTransferEndEvent(&c->y2r_event))) {
+            c->y2r_ok = 1;
+        } else {
+            if (c->y2r_event) { svcCloseHandle(c->y2r_event); c->y2r_event = 0; }
+            y2rExit();
+        }
+    }
+    if (!c->y2r_ok) vp_log("y2r:u unavailable; using C YUV->RGB565 fallback");
+
+    c->sw_yuv_cap = (size_t)c->src_w * c->src_h * 3 / 2;
+    c->sw_yuv = linearAlloc(c->sw_yuv_cap + 64);
+    if (!c->sw_yuv) {
+        vp_log("no linear memory for SW YUV buffer");
+        return -1;
+    }
+
+    size_t frame_bytes = (size_t)c->src_w * c->src_h * 2;
+    if (video_setup_textures(c, 4, frame_bytes, 4096) < 0) {
+        free_video_buffers(c);
+        return -1;
+    }
+    c->sw_ok = 1;
+    vp_log("video %dx%d -> %dx%d on screen (SW%s %dx%d, %d slots, %s)", w, h, c->vis_w, c->vis_h,
+           c->y2r_ok ? "+Y2R" : "+C", c->src_w, c->src_h, c->nslot, c->avcc ? "mp4/avcC" : "annex-b");
+    return 0;
+}
+
+static int video_setup(vp_ctx *c, AVStream *st)
+{
+    int w = c->vpar->width, h = c->vpar->height;
+    if (w <= 0 || h <= 0 || w > 1920 || h > 720) return -1;
+    c->pw = round_up16(w); c->ph = round_up16(h);
+    /* citro2d draws in 400x240 coordinates on the top screen also in wide mode (the 800 px
+     * target just has twice the pixels across), so the layout is the same in both */
+    double s = fmin((double)TOP_W / w, (double)TOP_H / h);
+    c->vis_w = (int)(w * s) & ~1; c->vis_h = (int)(h * s) & ~1;
+    if (c->vis_w > TOP_W) c->vis_w = TOP_W;
+    if (c->vis_h > TOP_H) c->vis_h = TOP_H;
+    c->ox = (TOP_W - c->vis_w) / 2; c->oy = (TOP_H - c->vis_h) / 2;
+
+    if (init_h264_bitstream_info(c) < 0) return -1;
+
+    if (c->n3ds && video_setup_mvd(c, w, h) == 0) return 0;
+    if (c->n3ds) vp_log("MVD unavailable, falling back to software video decoder");
+    return video_setup_sw(c, w, h, st);
 }
 
 
 static u8 *mvd_buf(vp_ctx *c, size_t need)
 {
     if (need > c->mvd_in_cap) {
-        if (c->mvd_in) linearFree(c->mvd_in);
+        if (c->vctx) avcodec_free_context(&c->vctx);
+    if (c->vframe) av_frame_free(&c->vframe);
+    if (c->y2r_event) { svcCloseHandle(c->y2r_event); c->y2r_event = 0; }
+    if (c->y2r_ok) { y2rExit(); c->y2r_ok = 0; }
+    if (c->sw_yuv) linearFree(c->sw_yuv);
+    if (c->mvd_in) linearFree(c->mvd_in);
         if (need > SIZE_MAX - 65536) { c->mvd_in = NULL; c->mvd_in_cap = 0; return NULL; }
         c->mvd_in_cap = need + 65536;
         c->mvd_in = linearAlloc(c->mvd_in_cap);
@@ -1131,6 +1254,225 @@ static void video_decode(vp_ctx *c, AVPacket *p)
     }
 }
 
+/* ------------------------------------------------------------------ video (SW + Y2R) */
+static void cache_flush_range(const void *ptr, size_t bytes)
+{
+    u32 start = (u32)(uintptr_t)ptr & ~31u;
+    u32 end = ((u32)(uintptr_t)ptr + (u32)bytes + 31u) & ~31u;
+    if (end > start) svcFlushProcessDataCache(CUR_PROCESS_HANDLE, start, end - start);
+}
+
+static void cache_invalidate_range(void *ptr, size_t bytes)
+{
+    u32 start = (u32)(uintptr_t)ptr & ~31u;
+    u32 end = ((u32)(uintptr_t)ptr + (u32)bytes + 31u) & ~31u;
+    if (end > start) svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, start, end - start);
+}
+
+static int sw_y2r_convert(vp_ctx *c, const AVFrame *f, u16 *dst)
+{
+    if (!c->y2r_ok) return -1;
+    const sw_video_geom *g = &c->sw_geom;
+    int sw = g->src_w, sh = g->src_h;
+    int lines = sw_y2r_transfer_lines(sw, sh);
+    if (lines <= 0) return -1;
+
+    const u8 *sy, *su, *sv;
+    size_t y_bytes = (size_t)sw * sh;
+    size_t uv_bytes = (size_t)(sw / 2) * (sh / 2);
+    if (!g->ds2 && g->pic_h == sh &&
+        f->linesize[0] == sw && f->linesize[1] == sw / 2 && f->linesize[2] == sw / 2) {
+        sy = f->data[0];
+        su = f->data[1];
+        sv = f->data[2];
+        cache_flush_range(sy, y_bytes);
+        cache_flush_range(su, uv_bytes);
+        cache_flush_range(sv, uv_bytes);
+    } else {
+        sw_pack_yuv420p(f->data[0], f->linesize[0],
+                        f->data[1], f->linesize[1],
+                        f->data[2], f->linesize[2], g, c->sw_yuv);
+        cache_flush_range(c->sw_yuv, c->sw_yuv_cap);
+        sy = c->sw_yuv;
+        su = sy + y_bytes;
+        sv = su + uv_bytes;
+    }
+
+    size_t dst_bytes = (size_t)sw * sh * 2;
+    cache_invalidate_range(dst, dst_bytes);
+
+    int full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
+    int bt709 = f->colorspace == AVCOL_SPC_BT709;
+    Y2RU_ConversionParams p = {0};
+    p.input_format = INPUT_YUV420_INDIV_8;
+    p.output_format = OUTPUT_RGB_16_565;
+    p.rotation = ROTATION_NONE;
+    p.block_alignment = BLOCK_LINE;
+    p.input_line_width = (s16)sw;
+    p.input_lines = (s16)sh;
+    p.standard_coefficient = bt709
+        ? (full ? COEFFICIENT_ITU_R_BT_709 : COEFFICIENT_ITU_R_BT_709_SCALING)
+        : (full ? COEFFICIENT_ITU_R_BT_601 : COEFFICIENT_ITU_R_BT_601_SCALING);
+    p.alpha = 0xFF;
+
+    if (R_FAILED(Y2RU_SetConversionParams(&p)) ||
+        R_FAILED(Y2RU_SetSendingY(sy, (u32)y_bytes, (s16)sw, 0)) ||
+        R_FAILED(Y2RU_SetSendingU(su, (u32)uv_bytes, (s16)(sw / 2), 0)) ||
+        R_FAILED(Y2RU_SetSendingV(sv, (u32)uv_bytes, (s16)(sw / 2), 0)) ||
+        R_FAILED(Y2RU_SetReceiving(dst, (u32)dst_bytes, (s16)(sw * 2 * lines), 0)))
+        return -1;
+
+    svcClearEvent(c->y2r_event);
+    if (R_FAILED(Y2RU_StartConversion())) return -1;
+    Result wr = svcWaitSynchronization(c->y2r_event, 200000000ULL);
+    if (R_FAILED(wr) || render_interrupted(c)) {
+        Y2RU_StopConversion();
+        for (int i = 0; i < 100; i++) {
+            bool busy = false;
+            if (R_FAILED(Y2RU_IsBusyConversion(&busy)) || !busy) break;
+            svcSleepThread(500000);
+        }
+        return render_interrupted(c) ? -2 : -1;
+    }
+    cache_invalidate_range(dst, dst_bytes);
+    return 0;
+}
+
+static int sw_convert_frame(vp_ctx *c, const AVFrame *f, u16 *dst)
+{
+    if (f->width != c->vpar->width || f->height != c->vpar->height) {
+        vp_log("midstream video size changed (%dx%d -> %dx%d)",
+               c->vpar->width, c->vpar->height, f->width, f->height);
+        worker_fail(c);
+        return -1;
+    }
+    int full = f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVJ422P ||
+               f->color_range == AVCOL_RANGE_JPEG;
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
+        int yr = sw_y2r_convert(c, f, dst);
+        if (yr == 0) return 0;
+        if (yr == -2) return -1;
+        sw_yuv420p_to_rgb565_c(f->data[0], f->linesize[0],
+                               f->data[1], f->linesize[1],
+                               f->data[2], f->linesize[2],
+                               &c->sw_geom, full, dst);
+        cache_flush_range(dst, (size_t)c->src_w * c->src_h * 2);
+        return 0;
+    }
+    if (f->format == AV_PIX_FMT_YUV422P || f->format == AV_PIX_FMT_YUVJ422P) {
+        sw_yuv422p_to_rgb565_c(f->data[0], f->linesize[0],
+                               f->data[1], f->linesize[1],
+                               f->data[2], f->linesize[2],
+                               &c->sw_geom, full, dst);
+        cache_flush_range(dst, (size_t)c->src_w * c->src_h * 2);
+        return 0;
+    }
+    vp_log("unsupported video pixel format %d (e.g. 10-bit H.264)", f->format);
+    worker_fail(c);
+    return -1;
+}
+
+static int sw_emit(vp_ctx *c, int slot, double pts)
+{
+    state_store(&c->dphase, 6);
+    if (render_interrupted(c)) return 0;
+    u16 *o = c->ring[slot];
+    u32 n = (u32)(c->src_w * c->src_h), h = 2166136261u;
+    for (int k = 1; k < 16; k++) {
+        u16 *px = o + n / 16 * k + c->src_w / 2;
+        svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, (u32)px & ~31u, 32);
+        h ^= *px; h *= 16777619u;
+    }
+    c->ring_hash[slot] = h;
+    LightLock_Lock(&c->lock);
+    c->ring_pts[slot] = pts;
+    c->r_count++;
+    LightLock_Unlock(&c->lock);
+    if (__atomic_fetch_add(&c->frames_out, 1, __ATOMIC_RELAXED) == 0) vp_log("first frame decoded (sw)");
+    return 1;
+}
+
+static int sw_drain_frames(vp_ctx *c)
+{
+    while (!render_interrupted(c)) {
+        for (;;) {
+            LightLock_Lock(&c->lock);
+            int full = c->r_count >= c->nslot - 1;
+            LightLock_Unlock(&c->lock);
+            if (!full || render_interrupted(c)) break;
+            svcSleepThread(3000000);
+        }
+        if (render_interrupted(c)) return 0;
+
+        state_store(&c->dphase, 4);
+        int rc = avcodec_receive_frame(c->vctx, c->vframe);
+        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return 0;
+        if (rc < 0) {
+            if (c->render_fail++ < 5) vp_log("sw video decode failed %d", rc);
+            return -1;
+        }
+
+        LightLock_Lock(&c->lock);
+        int slot = (c->r_head + c->r_count) % c->nslot;
+        LightLock_Unlock(&c->lock);
+
+        state_store(&c->dphase, 5);
+        u64 cp0 = svcGetSystemTick();
+        int cv = sw_convert_frame(c, c->vframe, c->ring[slot]);
+        u64 cp_dt = svcGetSystemTick() - cp0;
+        c->cp_sum += cp_dt; c->ncp++;
+        if (cp_dt > c->cp_max) c->cp_max = cp_dt;
+
+        double pts = -1.0;
+        if (c->vframe->best_effort_timestamp != AV_NOPTS_VALUE) {
+            pts = c->vframe->best_effort_timestamp * c->vtb - c->start_time;
+            if (pts < 0) pts = 0;
+        }
+        av_frame_unref(c->vframe);
+        if (cv < 0) return -1;
+        c->nproc++;
+        if (!sw_emit(c, slot, pts)) return 0;
+    }
+    return 0;
+}
+
+static void sw_decode_packet(vp_ctx *c, AVPacket *p)
+{
+    if (c->need_key) {
+        if (!(p->flags & AV_PKT_FLAG_KEY)) return;
+        c->need_key = 0;
+    }
+    for (int i = 0; i < p->side_data_elems; i++) {
+        const AVPacketSideData *side = &p->side_data[i];
+        if (side->type == AV_PKT_DATA_PARAM_CHANGE ||
+            (side->type == AV_PKT_DATA_NEW_EXTRADATA &&
+             (side->size != (size_t)c->vpar->extradata_size ||
+              (side->size && (!c->vpar->extradata || memcmp(side->data, c->vpar->extradata, side->size)))))) {
+            vp_log("midstream video configuration changed; refusing stale SW buffers");
+            worker_fail(c); return;
+        }
+    }
+    if (c->catching_up) {
+        double late = state_load(&c->late_ms) / 1000.0;
+        c->vctx->skip_frame = late > 0.25 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+        c->vctx->skip_loop_filter = AVDISCARD_ALL;
+    } else {
+        c->vctx->skip_frame = AVDISCARD_DEFAULT;
+        c->vctx->skip_loop_filter = c->sw_base_skip_loop;
+    }
+    for (;;) {
+        if (render_interrupted(c)) return;
+        int rc = avcodec_send_packet(c->vctx, p);
+        if (rc == AVERROR(EAGAIN)) {
+            if (sw_drain_frames(c) < 0) return;
+            continue;
+        }
+        if (rc < 0 && c->render_fail++ < 5) vp_log("sw send_packet error %d", rc);
+        break;
+    }
+    sw_drain_frames(c);
+}
+
 /* ------------------------------------------------------------------ threads */
 static void reader_thread(void *arg)
 {
@@ -1149,9 +1491,8 @@ static void reader_thread(void *arg)
         LightLock_Unlock(&c->lock);
         if (bytes > c->cap_ahead && (c->aidx < 0 || acount > 30)) { svcSleepThread(10000000); continue; }
         /* the budget is an estimate: also stop reading if the heap itself gets low */
-        static int nread, low;
-        if (++nread % 128 == 0 || low) low = heap_free() < (6u << 20);
-        if (low && bytes > (2u << 20)) { svcSleepThread(50000000); continue; }
+        if (++c->nread % 128 == 0 || c->low_heap) c->low_heap = heap_free() < (c->n3ds ? (6u << 20) : (4u << 20));
+        if (c->low_heap && bytes > (2u << 20)) { svcSleepThread(50000000); continue; }
         AVPacket *p = av_packet_alloc();
         if (!p) { worker_fail(c); break; }
         int r = av_read_frame(c->fmt, p);
@@ -1238,7 +1579,13 @@ static AVPacket *catch_up_to_keyframe(vp_ctx *c, AVPacket *current)
                          from, target_pts, clock);
     late_set(c, 0);
     c->catching_up = 0;
-    if (!reset_mvd(c)) worker_fail(c);
+    if (c->sw_ok) {
+        avcodec_flush_buffers(c->vctx);
+        c->need_key = 1;
+        c->sw_eof_sent = 0;
+        c->vctx->skip_frame = AVDISCARD_DEFAULT;
+        c->vctx->skip_loop_filter = c->sw_base_skip_loop;
+    } else if (!reset_mvd(c)) worker_fail(c);
     return current;
 }
 
@@ -1256,8 +1603,18 @@ static void decoder_thread(void *arg)
             c->mvd_reset = 0;
             if (!reset_mvd(c)) { worker_fail(c); break; }
         }
+        if (c->sw_reset) {
+            c->sw_reset = 0;
+            if (c->vctx) {
+                avcodec_flush_buffers(c->vctx);
+                c->vctx->skip_frame = AVDISCARD_DEFAULT;
+                c->vctx->skip_loop_filter = c->sw_base_skip_loop;
+            }
+            c->need_key = 1;
+            c->sw_eof_sent = 0;
+        }
         int did = 0;
-        if (c->vidx >= 0 && c->mvd_ok) {
+        if (c->vidx >= 0 && (c->mvd_ok || c->sw_ok)) {
             LightLock_Lock(&c->lock);
             int room = c->r_count < c->nslot - 1;
             LightLock_Unlock(&c->lock);
@@ -1297,7 +1654,8 @@ static void decoder_thread(void *arg)
                     if (render_interrupted(c)) { past_keep(c, &c->pv, p); continue; }
                     state_store(&c->dphase, 3);
                     u64 d0 = svcGetSystemTick(), cp_before = c->cp_sum;
-                    video_decode(c, p);
+                    if (c->sw_ok) sw_decode_packet(c, p);
+                    else video_decode(c, p);
                     u64 dt = svcGetSystemTick() - d0 - (c->cp_sum - cp_before);   /* without the frame copies */
                     c->dec_sum += dt; c->ndec++;
                     if (dt > c->dec_max) c->dec_max = dt;
@@ -1321,6 +1679,12 @@ static void decoder_thread(void *arg)
                             state_store(&c->dphase, 0);
                             continue;
                         }
+                        state_store(&c->dphase, 0);
+                    } else if (c->sw_ok && !c->sw_eof_sent && !render_interrupted(c)) {
+                        state_store(&c->dphase, 5);
+                        c->sw_eof_sent = 1;
+                        avcodec_send_packet(c->vctx, NULL);
+                        sw_drain_frames(c);
                         state_store(&c->dphase, 0);
                     }
                     if (!render_interrupted(c)) state_store(&c->decoder_done, 1);
@@ -1410,7 +1774,7 @@ static int gpu_draw(vp_ctx *c, int slot, double pts)
     /* plain bilinear filtering only looks at 2x2 source pixels per screen pixel: shrinking 2-3x
      * that aliases (grain and dark gradients turn into dotted patterns). Average four bilinear
      * taps half a source pixel apart instead (~3x3 pixel footprint, like a small box filter). */
-    int taps = (sx < 0.9f || sy < 0.9f) ? 4 : 1;
+    int taps = (c->n3ds && (sx < 0.9f || sy < 0.9f)) ? 4 : 1;
     for (int k = 0; k < taps; k++) {
         float dx = taps > 1 ? ((k & 1) ? 0.5f : -0.5f) * sx : 0;
         float dy = taps > 1 ? ((k & 2) ? 0.5f : -0.5f) * sy : 0;
@@ -1582,6 +1946,7 @@ static int do_seek(vp_ctx *c, double target)
     /* libctru shutdown may wait indefinitely on a busy MVD. Do not call it on
      * the input/display thread; the decoder performs the reset before its next packet. */
     c->mvd_reset = c->mvd_ok && c->mvd_dirty;
+    c->sw_reset = c->sw_ok;
     if (c->actx) avcodec_flush_buffers(c->actx);
     if (c->aidx >= 0 && c->swr) {
         swr_close(c->swr);
@@ -1610,7 +1975,7 @@ static int do_seek(vp_ctx *c, double target)
     /* from the network the first keyframe is not known yet: audio waits for it; from memory the
      * start was chosen above */
     c->audio_from = mem ? audio_start : -1e9;
-    state_store(&c->key_wait, !mem && c->aidx >= 0 && c->vidx >= 0 && c->mvd_ok);
+    state_store(&c->key_wait, !mem && c->aidx >= 0 && c->vidx >= 0 && (c->mvd_ok || c->sw_ok));
     late_set(c, 0); c->catching_up = 0; c->last_key_scan = 0;
     c->drain = 0;
     c->eof_drained = 0;
@@ -1653,11 +2018,14 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     snprintf(vp_referer, sizeof vp_referer, "%s", referer ? referer : "");
     memset(&vp_net_stats, 0, sizeof vp_net_stats);
 
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    c->n3ds = n3ds ? 1 : 0;
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    /* downloads below the display loop: the loop sleeps between display checks, so they
-     * still get nearly all of the core, but can no longer delay a frame when the read-ahead fills */
-    vp_net_set_priority(prio + 1);
+    /* downloads below the display loop (and below SW decode on Old 3DS so TLS/demux
+     * doesn't preempt playback or steal Core 1's 30% audio slice) */
+    vp_net_set_priority(c->n3ds ? prio + 1 : prio + 2);
     av_log_set_level(vp_debug ? AV_LOG_VERBOSE : AV_LOG_ERROR);
     av_log_set_callback(vp_debug ? vp_av_log_cb : av_log_default_callback);
     u64 t_open = osGetTime();
@@ -1721,8 +2089,12 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         }
         /* the New 3DS decoder's system module crashes on 1080p input, whatever the work buffer
          * size (a null read inside mvd, takes the whole console down - seen on hardware), and
-         * 3DS Wi-Fi could not keep up with those bitrates anyway. Cinema-wide 1920x818 does decode,
-         * but at 52 ms a frame - too slow. Widescreen 720p (e.g. 1690x720) is allowed. */
+         * 3DS Wi-Fi could not keep up with those bitrates anyway. Old 3DS software H.264
+         * cannot keep up with 720p or fit its DPB safely in 64 MB RAM, so cap Old 3DS at 480p. */
+        if (!c->n3ds && (c->vpar->height > 496 || c->vpar->width > 1152)) {
+            snprintf(err, errlen, "only available in %dx%d here - too big for Old 3DS", c->vpar->width, c->vpar->height);
+            goto out;
+        }
         if (c->vpar->height > 720 || c->vpar->width > 1920) {
             snprintf(err, errlen, "only available in %dx%d here - too big for the 3DS", c->vpar->width, c->vpar->height);
             goto out;
@@ -1732,7 +2104,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { snprintf(err, errlen, "2D init failed"); goto out; }
         c->c2d_ok = 1;
         C2D_Prepare();
-        if (video_setup(c)) { snprintf(err, errlen, "hardware video decoder unavailable"); goto out; }
+        if (video_setup(c, st)) { snprintf(err, errlen, "video decoder unavailable"); goto out; }
     }
     if (c->aidx >= 0) {
         AVStream *st = c->fmt->streams[c->aidx];
@@ -1779,9 +2151,13 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     vp_log("streams: video %s%s, audio %s, duration %.0fs", vcodec, c->vidx >= 0 ? "" : "",
            c->aidx >= 0 ? avcodec_get_name(c->actx->codec_id) : "none", duration);
 
-    {   /* use the free heap for packets: 3/4 read ahead, 1/4 kept behind for seeking back */
+    {   /* use the free heap for packets: 3/4 read ahead, 1/4 kept behind for seeking back.
+         * In SW mode on Old 3DS, FFmpeg allocates the H.264 DPB lazily inside decoder_thread,
+         * so keep generous heap reserve and cap packet queues. */
         size_t fr = heap_free();
-        size_t budget = fr > MEM_RESERVE + MEM_MIN ? fr - MEM_RESERVE : MEM_MIN;
+        size_t reserve = (c->sw_ok && !c->n3ds) ? MEM_RESERVE_O3DS : MEM_RESERVE;
+        size_t budget = fr > reserve + MEM_MIN ? fr - reserve : MEM_MIN;
+        if (c->sw_ok && !c->n3ds && budget > O3DS_PKT_BUDGET) budget = O3DS_PKT_BUDGET;
         c->cap_ahead = budget / 4 * 3;
         c->cap_past = budget - c->cap_ahead;
         vp_log("memory: heap %lu/%lu KB free, linear %lu KB free -> buffer %lu KB ahead, %lu KB behind",
@@ -1802,7 +2178,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         C2D_Prepare();
     }
     /* (C2D_CreateScreenTarget is always 400 wide) */
-    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH16);
     if (!c->target) { snprintf(err, errlen, "GPU render target allocation failed"); goto out; }
     C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
         GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
@@ -1815,16 +2191,31 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         c->stex_ok = 1;
     }
 
-    bool n3ds = false;
-    APT_CheckNew3DS(&n3ds);
-    treader = threadCreate(reader_thread, c, 96 * 1024, prio + 1, -2, false);
-    tdec = threadCreate(decoder_thread, c, 96 * 1024, prio - 1, n3ds ? 2 : 1, false);
-    if (tdec) vp_log("decoder thread on core %d", n3ds ? 2 : 1);
-    if (!tdec) { tdec = threadCreate(decoder_thread, c, 96 * 1024, prio - 1, -2, false); vp_log("decoder thread on the app core (core 2 refused)"); }
-    if (c->aidx >= 0) {
-        taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, n3ds ? 2 : 1, false);
-        if (!taud) taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, -2, false);
-    } else c->audio_parked = 1;
+    if (c->n3ds) {
+        treader = threadCreate(reader_thread, c, 96 * 1024, prio + 1, -2, false);
+        tdec = threadCreate(decoder_thread, c, c->sw_ok ? 192 * 1024 : 96 * 1024, prio - 1, 2, false);
+        if (tdec) vp_log("decoder thread on core 2");
+        if (!tdec) {
+            tdec = threadCreate(decoder_thread, c, c->sw_ok ? 192 * 1024 : 96 * 1024,
+                                c->sw_ok ? prio + 1 : prio - 1, -2, false);
+            vp_log("decoder thread on app core (core 2 refused)");
+        }
+        if (c->aidx >= 0) {
+            taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, 2, false);
+            if (!taud) taud = threadCreate(audio_thread, c, 64 * 1024, prio - 2, -2, false);
+        } else c->audio_parked = 1;
+    } else {
+        /* Old 3DS: tdec runs on Core 0 at lower priority than main (prio + 1) so UI/input/GPU
+         * preempts SW decode; taud gets Core 1's 30% slice exclusively; treader stays on Core 0. */
+        treader = threadCreate(reader_thread, c, 96 * 1024, prio + 2, -2, false);
+        tdec = threadCreate(decoder_thread, c, 192 * 1024, prio + 1, -2, false);
+        if (tdec) vp_log("decoder thread on core 0 (SW)");
+        if (c->aidx >= 0) {
+            taud = threadCreate(audio_thread, c, 64 * 1024, prio - 1, 1, false);
+            if (taud) vp_log("audio thread on core 1");
+            else { taud = threadCreate(audio_thread, c, 64 * 1024, prio - 1, -2, false); vp_log("audio thread on core 0"); }
+        } else c->audio_parked = 1;
+    }
     if (!treader || !tdec || (c->aidx >= 0 && !taud)) { snprintf(err, errlen, "cannot start threads"); goto stop; }
 
     int paused = 0, started = 0, lid_closed = 0;
@@ -2076,8 +2467,9 @@ video_progress:
             } else late_set(c, 0);
             /* The media-clock watchdog handles normal playback. Once audio
              * is held, use wall time so a decoder/GPU stall still recovers. */
+            int hold_limit = vp_net_stats.waiting && !ring && !queued ? 150000 : (c->sw_ok ? 10000 : 5000);
             int hold_stalled = drawing && sync_hold &&
-                               watch_now - last_picture_time >= (vp_net_stats.waiting && !ring && !queued ? 150000 : 5000);
+                               watch_now - last_picture_time >= (u64)hold_limit;
             if (hold_stalled ||
                 video_watchdog_step(&video_watch, watch_now, clock, (unsigned)c->shown,
                                     drawing && !sync_hold && !buffering && !at_end)) {
@@ -2177,6 +2569,7 @@ video_progress:
                            c->vpar ? c->vpar->width : 0, c->vpar ? c->vpar->height : 0, vcodec, kbps };
             s.fps_drawn = c->fps_drawn; s.fps_new = c->fps_new; s.fps_dec = c->fps_dec;
             s.seek_to = -1;
+            s.sw_dec = c->sw_ok;
             if (skip_t) s.seek_to = fmax(0, fmin(duration - 1, shown_pts + skip_sum));
             g_ui->status(title, &s);
             last_status = now;
@@ -2237,6 +2630,11 @@ out:
         }
         threadFree(cleanup);
     }
+    if (c->vctx) avcodec_free_context(&c->vctx);
+    if (c->vframe) av_frame_free(&c->vframe);
+    if (c->y2r_event) { svcCloseHandle(c->y2r_event); c->y2r_event = 0; }
+    if (c->y2r_ok) { y2rExit(); c->y2r_ok = 0; }
+    if (c->sw_yuv) linearFree(c->sw_yuv);
     if (c->mvd_in) linearFree(c->mvd_in);
     for (unsigned i = 0; i < 2; i++)
         if (c->mvd_render_buffer[i]) linearFree(c->mvd_render_buffer[i]);

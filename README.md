@@ -1,6 +1,6 @@
 # ani3ds
 
-ani-cli for the **New 3DS**: search anime, pick an episode and stream it, with subtitles, entirely on the console (no PC or server needed). Video is decoded by the New 3DS hardware decoder (MVD) and scaled to the screen by the GPU, audio is decoded by ffmpeg on the CPU and played through the DSP.
+ani-cli for the **3DS family** (Old 3DS / Old 2DS / New 3DS / New 2DS XL): search anime, pick an episode and stream it, with subtitles, entirely on the console (no PC or server needed). On New 3DS, video is decoded by the hardware decoder (MVD); on Old 3DS / Old 2DS (and `.3dsx`), video is software-decoded by FFmpeg and color-converted in hardware via `y2r:u`, then scaled to the screen by the GPU. Audio is decoded by FFmpeg on the CPU and played through the DSP.
 
 Uses the same source as ani-cli 5.2 (miruro).
 
@@ -21,7 +21,7 @@ Since 0.3 it has a graphical interface that works like visiting a website: the s
 ## Features
 - Search, episode lists, watch history ("continue")
 - Sub / dub, subtitles (VTT/SRT/ASS) drawn on the video, size adjustable from 75 to 200 % (smoothed when enlarged)
-- HLS streaming up to 720p (pick 480p or 720p as the maximum, cinema-wide 720p like 1690x720 included), also with a separate audio track
+- HLS streaming up to 720p on New 3DS (360p / 480p / 720p) and up to 480p on Old 3DS (240p / 360p / 480p, defaulting to 360p with automatic fallback if only 480p is available)
 - Clean picture: the GPU scales the video to the screen with smoothing (no line patterns in dark scenes)
 - 720p is shrunk to half size by the hardware decoder and then scaled by the GPU, so even busy 3D CG shows play at full frame rate
 - Picture and sound stay in sync: if the decoder can't keep up, it leaves out single frames that nothing else depends on instead of falling behind
@@ -47,10 +47,11 @@ Since 0.3 it has a graphical interface that works like visiting a website: the s
 **Everywhere else:** SELECT switches between the graphical and the classic interface
 
 ## Requirements
-- New 3DS / New 2DS XL (the MVD hardware decoder does not exist on the old models)
-- Install as **CIA** (a .3dsx cannot use the `mvd:STD` service)
-- Wi-Fi with roughly 2-3 Mbit/s for 720p
-- 480p and 720p play smoothly, also heavy 3D CG shows, in 400 and 800 px mode
+- Any Nintendo 3DS / 2DS system (Old 3DS / Old 3DS XL / Old 2DS / New 3DS / New 3DS XL / New 2DS XL)
+- Install as **CIA** (recommended; on New 3DS, `.3dsx` cannot use `mvd:STD` and falls back to software decoding)
+- Wi-Fi with roughly 1 Mbit/s for 360p (Old 3DS) or 2-3 Mbit/s for 720p (New 3DS)
+- Old 3DS / 2DS: 240p and 360p play via software decode + `y2r:u` hardware conversion (480p is heavy on the 268 MHz ARM11 and may drop frames)
+- New 3DS / New 2DS XL: 480p and 720p play smoothly via MVD, also heavy 3D CG shows, in 400 and 800 px mode (800 px mode is automatically disabled on 2DS models)
 
 ## Install with FBI
 In FBI, open **Remote Install → Scan QR Code** and scan this code. It always installs the CIA from the latest release.
@@ -61,7 +62,7 @@ Or download `ani3ds.cia` from [Releases](https://github.com/affemitwaffe091/ani3
 
 ## Limits
 - 1080p-only streams cannot play (the MVD system module crashes on 1080p); servers that only have 1080p are skipped
-- The app refuses streams larger than 1920x720
+- On New 3DS, the app refuses streams larger than 1920x720; on Old 3DS / 2DS, streams larger than 1152x496 are refused to stay within 64 MB RAM and software decode limits
 
 ## Files on the SD card (`sdmc:/3ds/ani3ds/`)
 - `history.txt` holds watch history keyed by AniList ID, `covers.txt` holds cover URLs, and `config.txt` holds app preferences.

@@ -1,13 +1,14 @@
 /*
- * ani3ds - ani-cli for the New 3DS.
+ * ani3ds - ani-cli for the 3DS (New 3DS MVD hardware + Old 3DS/2DS software + Y2R).
  * Same source and flow as ani-cli 5.2.0 (miruro -> provider servers -> HLS),
- * playback through the hardware H.264 decoder, soft subtitles on screen.
+ * soft subtitles on screen.
  *
  * Graphical interface: gui.c. This file: settings, history, playback glue and the classic
  * text interface (top screen: lists, bottom screen: help, status, log).
  * Files: sdmc:/3ds/ani3ds/{history.txt,covers.txt,config.txt,log.txt}
  */
 #include <3ds.h>
+#include <3ds/allocator/mappable.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,15 +23,52 @@
 #include "subs.h"
 #include "overlay.h"
 #include "vp.h"
+#include "gx.h"
 #include "app.h"
+#include "heap_config.h"
+#include "quality_fit.h"
 
 /* libctru's default main stack is 32 KB; ffmpeg's stream probing decodes
- * H.264 on this thread and needs much more (crashed in ff_h264 at 0.1) */
-u32 __stacksize__ = 2 * 1024 * 1024;
+ * H.264 on this thread and needs more (crashed in ff_h264 at 0.1). */
+u32 __stacksize__ = 1024 * 1024;
 
 #define DIR "sdmc:/3ds/ani3ds"
-#define SOC_SIZE 0x200000
+#define SOC_SIZE 0x100000
 #define ROWS 24                 /* list rows on the top screen */
+
+extern char *fake_heap_start;
+extern char *fake_heap_end;
+extern u32 __ctru_heap;
+extern u32 __ctru_linear_heap;
+extern u32 __ctru_heap_size;
+extern u32 __ctru_linear_heap_size;
+
+void __system_allocateHeaps(void)
+{
+    Handle reslimit = 0;
+    if (R_FAILED(svcGetResourceLimit(&reslimit, CUR_PROCESS_HANDLE)))
+        svcBreak(USERBREAK_PANIC);
+
+    s64 maxCommit = 0, currentCommit = 0;
+    ResourceLimitType reslimitType = RESLIMIT_COMMIT;
+    svcGetResourceLimitLimitValues(&maxCommit, reslimit, &reslimitType, 1);
+    svcGetResourceLimitCurrentValues(&currentCommit, reslimit, &reslimitType, 1);
+    svcCloseHandle(reslimit);
+
+    u32 remaining = (u32)(maxCommit - currentCommit) & ~0xFFFu;
+    compute_3ds_heaps((u32)maxCommit, remaining, &__ctru_heap_size, &__ctru_linear_heap_size);
+
+    if (R_FAILED(svcControlMemory(&__ctru_heap, OS_HEAP_AREA_BEGIN, 0x0,
+                                  __ctru_heap_size, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
+        svcBreak(USERBREAK_PANIC);
+    if (R_FAILED(svcControlMemory(&__ctru_linear_heap, 0x0, 0x0,
+                                  __ctru_linear_heap_size, MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE)))
+        svcBreak(USERBREAK_PANIC);
+
+    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+    fake_heap_start = (char *)__ctru_heap;
+    fake_heap_end = fake_heap_start + __ctru_heap_size;
+}
 
 static PrintConsole top, bot;   /* bot: rows 0-17 of the bottom screen (help, log) */
 static PrintConsole setc;       /* rows 18-29: touch settings, playback status */
@@ -43,10 +81,12 @@ static FILE *g_logf;
 hist_t g_hist[HIST_MAX];
 int g_nhist;
 
+int g_n3ds;
+int g_is_2ds;
 char g_mode[8] = "sub";
 int g_subs_on = 1;
-int g_maxq = 480;        /* largest stream height to pick when smaller ones exist */
-int g_wide = 1;                 /* 800 px top screen (videos and the graphical interface) */
+int g_maxq = 360;        /* largest stream height to pick (360 default on Old 3DS, 480 on New 3DS) */
+int g_wide = 0;                 /* 800 px top screen (New 3DS / Old 3DS XL, disabled on 2DS) */
 int g_subsize = 100;     /* subtitle size in percent (D-pad up/down while playing) */
 int g_bot_off;                  /* bottom screen backlight off (SELECT) */
 int g_ui_text;                  /* classic text interface (config ui=text) */
@@ -204,8 +244,8 @@ static void apply_setting(int id, int during_playback)
     switch (id) {
     case S_MODE: strcpy(g_mode, strcmp(g_mode, "sub") ? "sub" : "dub"); break;
     case S_SUBS: g_subs_on = !g_subs_on; break;
-    case S_MAXQ: g_maxq = g_maxq == 480 ? 720 : 480; break;
-    case S_WIDE: g_wide = !g_wide; break;
+    case S_MAXQ: g_maxq = ani_next_maxq(g_maxq, 1, g_n3ds); break;
+    case S_WIDE: if (g_is_2ds) return; g_wide = !g_wide; break;
     case S_SCREEN: g_bot_off = !g_bot_off; bottom_light(!g_bot_off); return;
     case S_SUBSIZE: g_subsize = 100; overlay_set_size(100); break;   /* the "reset" button */
     }
@@ -241,10 +281,24 @@ static void draw_slots(const slot_t *v, int n)
             g_hit_row[S_SUBSIZE] = (setc.windowY - 1) + (setc.cursorY - 1);
             continue;
         }
+        if (v[i].id == S_MAXQ) {
+            static const int o3[3] = { 240, 360, 480 };
+            static const int n3[3] = { 360, 480, 720 };
+            const int *ts = g_n3ds ? n3 : o3;
+            printf("\x1b[%d;1H\x1b[2K  %-14s", v[i].row + 1, name[S_MAXQ]);
+            for (int t = 0; t < 3; t++)
+                printf("%s %dp \x1b[0m ", g_maxq == ts[t] ? "\x1b[30;47m" : "\x1b[2m", ts[t]);
+            g_hit_row[S_MAXQ] = (setc.windowY - 1) + (setc.cursorY - 1);
+            continue;
+        }
+        if (v[i].id == S_WIDE && g_is_2ds) {
+            printf("\x1b[%d;1H\x1b[2K  %-14s\x1b[2m400 px (2DS)\x1b[0m", v[i].row + 1, name[S_WIDE]);
+            g_hit_row[S_WIDE] = -9;
+            continue;
+        }
         switch (v[i].id) {
         case S_MODE: a = "sub"; b = "dub"; first = !strcmp(g_mode, "sub"); break;
         case S_SUBS: a = "on"; b = "off"; first = g_subs_on; break;
-        case S_MAXQ: a = "480p"; b = "720p"; first = g_maxq == 480; break;
         case S_WIDE: a = "400 px"; b = "800 px"; first = !g_wide; break;
         default: a = "on"; b = "off"; first = !g_bot_off; break;
         }
@@ -375,8 +429,8 @@ static void load_config(void)
             if (l[8] && strspn(l + 8, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == strlen(l + 8))
                 snprintf(g_sub_lang, sizeof g_sub_lang, "%s", l + 8);
         }
-        if (!strncmp(l, "maxq=", 5)) g_maxq = atoi(l + 5) >= 720 ? 720 : 480;
-        if (!strncmp(l, "wide=", 5)) g_wide = atoi(l + 5) != 0;
+        if (!strncmp(l, "maxq=", 5)) g_maxq = ani_clamp_maxq(atoi(l + 5), g_n3ds);
+        if (!strncmp(l, "wide=", 5)) g_wide = g_is_2ds ? 0 : (atoi(l + 5) != 0);
         if (!strncmp(l, "subsize=", 8)) { overlay_set_size(atoi(l + 8)); g_subsize = overlay_size(); }
         if (!strncmp(l, "ui=text", 7)) g_ui_text = 1;
         if (!strncmp(l, "ui=gui", 6)) g_ui_text = 0;
@@ -709,17 +763,21 @@ static volatile int g_reopen;            /* screen width changed during playback
 static char g_lastlog[160];
 static volatile int g_lastlog_new;
 
-/* 804 MHz always; the New 3DS L2 cache unless sdmc:/3ds/ani3ds/nol2 exists (turning it off did
- * not change the repeated pictures). Re-applied after HOME, where libctru resets it. */
+/* New 3DS: 804 MHz + L2 cache (unless nol2 exists). Old 3DS: 30% of Core 1 via APT. */
 static int g_l2;
 static void cpu_config(void)
 {
+    if (!g_n3ds) {
+        Result r = APT_SetAppCpuTimeLimit(30);
+        app_log("cpu: O3DS 268MHz, core1=30%% (r=%08lx)", r);
+        return;
+    }
     FILE *f = fopen(DIR "/nol2", "r");
     g_l2 = f == NULL;
     if (f) fclose(f);
     Result r = -1;
     if (R_SUCCEEDED(ptmSysmInit())) { r = PTMSYSM_ConfigureNew3DSCPU(g_l2 ? 3 : 1); ptmSysmExit(); }
-    app_log("cpu: 804MHz, L2 %s (r=%08lx)", g_l2 ? "on" : "off", r);
+    app_log("cpu: N3DS 804MHz, L2 %s (r=%08lx)", g_l2 ? "on" : "off", r);
 }
 static void cpu_hook(APT_HookType t, void *p)
 {
@@ -771,7 +829,7 @@ static void vp_status_cb(const char *title, const vp_state *st)
     }
     consoleSelect(&setc);   /* status on the lower part, touch settings under it */
     printf("\x1b[1;1H\x1b[2K\x1b[33mframes/s  drawn %2d  new %2d  decoded %2d%s\x1b[0m",
-           st->fps_drawn, st->fps_new, st->fps_dec, g_l2 ? "" : "  noL2");
+           st->fps_drawn, st->fps_new, st->fps_dec, st->sw_dec ? "  SW" : (g_l2 ? "" : "  noL2"));
     printf("\x1b[2;1H\x1b[2K\x1b[36m%s %d:%02d", st->paused ? "PAUSED " : st->buffering ? "loading" : "playing", p / 60, p % 60);
     if (d > 0) printf("/%d:%02d", d / 60, d % 60);
     if (st->seek_to >= 0) {   /* L/R presses being added up */
@@ -919,6 +977,7 @@ int play_episode(int ei, char *msg, size_t msglen)
         if (g_nsrc <= 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
         logf_("%d servers\n", g_nsrc);
         ani_select_subtitles(g_src, g_nsrc, g_sub_lang);
+        int try_maxq = g_maxq;
         for (;;) {
             if (!started && osGetTime() - startup_began > 180000) {
                 snprintf(msg, msglen, "Playback startup timed out after trying %d sources", fails);
@@ -926,9 +985,15 @@ int play_episode(int ei, char *msg, size_t msglen)
             }
             busy("checking streams");
             u64 pick_start = osGetTime();
-            int k = ani_pick(g_src, g_nsrc, g_maxq, err, sizeof err);
-            app_log("startup stream checks %lums (result %d)", (unsigned long)(osGetTime() - pick_start), k);
+            int k = ani_pick(g_src, g_nsrc, try_maxq, err, sizeof err);
+            app_log("startup stream checks %lums (maxq %d, result %d)", (unsigned long)(osGetTime() - pick_start), try_maxq, k);
             if (k == -2) { logf_("checking more listed servers\n"); continue; }
+            if (k < 0 && try_maxq < 480) {
+                try_maxq = try_maxq < 360 ? 360 : 480;
+                ani_pick_reset_rejected(g_src, g_nsrc);
+                logf_("retrying sources up to %dp\n", try_maxq);
+                continue;
+            }
             if (k < 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
             source_t *s = &g_src[k];
             if (vp_debug) {
@@ -975,9 +1040,9 @@ int play_episode(int ei, char *msg, size_t msglen)
             g_woke = 0;
             g_asleep = 0;
             g_reopen = 0;
-            vp_wide = g_wide;
+            vp_wide = g_is_2ds ? 0 : g_wide;
             vp_set_ui(&g_ui);
-            vp_max_h = g_maxq;
+            vp_max_h = try_maxq;
             vp_master_text = s->master;
             vp_master_url = s->final_url[0] ? s->final_url : s->url;
             snprintf(vp_origin, sizeof vp_origin, "%s", s->origin);
@@ -1289,7 +1354,7 @@ static int home(void)
         else {
             consoleSelect(&top);
             consoleClear();
-            printf("\x1b[1;1H\x1b[36;1mani3ds " VERSION "\x1b[0m  - ani-cli for the New 3DS\n\n");
+            printf("\x1b[1;1H\x1b[36;1mani3ds " VERSION "\x1b[0m  - ani-cli for the 3DS\n\n");
             printf("Nothing watched yet.\n\nPress \x1b[33mX\x1b[0m to search for an anime.\n");
             present();
         }
@@ -1332,6 +1397,21 @@ int main(int argc, char **argv)
     mkdir("sdmc:/3ds", 0777);
     mkdir(DIR, 0777);
     romfsInit();
+    {
+        bool n3ds = false;
+        APT_CheckNew3DS(&n3ds);
+        g_n3ds = n3ds ? 1 : 0;
+        u8 model = 0;
+        if (R_SUCCEEDED(cfguInit())) {
+            if (R_SUCCEEDED(CFGU_GetSystemModel(&model)) &&
+                (model == CFG_MODEL_2DS || model == CFG_MODEL_N2DSXL))
+                g_is_2ds = 1;
+            cfguExit();
+        }
+        g_maxq = g_n3ds ? 480 : 360;
+        g_wide = (g_n3ds && !g_is_2ds) ? 1 : 0;
+        gx_set_allow_wide(!g_is_2ds);
+    }
     load_config();
     static aptHookCookie cpu_cookie;
     cpu_config();
@@ -1340,9 +1420,7 @@ int main(int argc, char **argv)
 
     consoleSelect(&bot);
     printf("ani3ds starting...\n");
-    bool n3ds = false;
-    APT_CheckNew3DS(&n3ds);
-    if (!n3ds) printf("\x1b[31mThis is not a New 3DS: video needs the\nNew 3DS hardware decoder.\x1b[0m\n");
+    printf("mode: %s%s\n", g_n3ds ? "New 3DS (MVD)" : "Old 3DS (SW+Y2R)", g_is_2ds ? " [2DS]" : "");
     u32 *socbuf = memalign(0x1000, SOC_SIZE);
     Result rc = socbuf ? socInit(socbuf, SOC_SIZE) : -1;
     if (R_FAILED(rc)) printf("\x1b[31msocInit failed: %08lx\x1b[0m\n", (unsigned long)rc);

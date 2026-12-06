@@ -101,4 +101,7 @@ int ani_episode_subtitle(CURL *worker, const char *id, const char *ep, const cha
                          subtitle_language_t *seen, int *nseen, int cap);
 /* -2 means that eight further requests were checked and more remain. */
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen);
+/* Reset sources rejected only for exceeding maxq (-1) so a higher tier can retry
+ * without losing playback failures (-3) or unreachable hosts (-2). */
+void ani_pick_reset_rejected(source_t *v, int n);
 #endif

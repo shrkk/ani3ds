@@ -7,7 +7,7 @@
 
 static C3D_RenderTarget *g_top, *g_bot;
 static C2D_TextBuf g_tb;
-static int g_ok, g_c3d, g_c2d, g_want_wide, g_wide_on, g_shadow;
+static int g_ok, g_c3d, g_c2d, g_allow_wide = 1, g_want_wide, g_wide_on, g_shadow;
 static float g_lf = 30;            /* line feed of the system font at scale 1 */
 static float g_asc[128];           /* advance widths of ASCII at scale 1 */
 static const char *g_ell = "\xe2\x80\xa6";
@@ -18,7 +18,7 @@ int gx_ready(void) { return g_ok; }
 static C3D_RenderTarget *top_target(int wide)
 {
     if (!wide) return C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
-    C3D_RenderTarget *t = C3D_RenderTargetCreate(SCR_H, TOP_W * 2, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTarget *t = C3D_RenderTargetCreate(SCR_H, TOP_W * 2, GPU_RB_RGBA8, GPU_RB_DEPTH16);
     if (t)
         C3D_RenderTargetSetOutput(t, GFX_TOP, GFX_LEFT,
             GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
@@ -27,8 +27,15 @@ static C3D_RenderTarget *top_target(int wide)
     return t;
 }
 
+void gx_set_allow_wide(int allow)
+{
+    g_allow_wide = allow ? 1 : 0;
+    if (!g_allow_wide) gx_set_wide(0);
+}
+
 void gx_set_wide(int on)
 {
+    if (!g_allow_wide) on = 0;
     g_want_wide = on;
     if (!g_ok || on == g_wide_on) return;
     C3D_RenderTargetDelete(g_top);   /* waits until the GPU is done with it */
