@@ -1379,10 +1379,11 @@ static int sw_emit(vp_ctx *c, int slot, double pts)
 static int sw_y2r_finish(vp_ctx *c)
 {
     if (!c->y2r_active) return 1;
+    u64 w0 = svcGetSystemTick();
     Result wr = svcWaitSynchronization(c->y2r_event, 200000000ULL);
+    u64 cp_dt = svcGetSystemTick() - w0;
     int slot = c->y2r_slot;
     double pts = c->y2r_pts;
-    u64 cp_dt = svcGetSystemTick() - c->y2r_t0;
     av_frame_unref(c->y2r_frame);
     c->y2r_active = 0;
     c->y2r_slot = -1;
@@ -1411,7 +1412,11 @@ static int sw_convert_or_start(vp_ctx *c, AVFrame *f, int slot, double pts)
     int full = f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVJ422P ||
                f->color_range == AVCOL_RANGE_JPEG;
     if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
+        u64 s0 = svcGetSystemTick();
         if (sw_y2r_start(c, f, dst) == 0) {
+            u64 sdt = svcGetSystemTick() - s0;
+            c->cp_sum += sdt;
+            if (sdt > c->cp_max) c->cp_max = sdt;
             c->y2r_t0 = svcGetSystemTick();
             c->y2r_slot = slot;
             c->y2r_pts = pts;
@@ -1533,7 +1538,7 @@ static void sw_decode_packet(vp_ctx *c, AVPacket *p)
     }
     if (c->catching_up) {
         double late = state_load(&c->late_ms) / 1000.0;
-        c->vctx->skip_frame = late > (!c->n3ds ? 0.08 : 0.25) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+        c->vctx->skip_frame = late > 0.25 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
         c->vctx->skip_loop_filter = AVDISCARD_ALL;
     } else {
         c->vctx->skip_frame = AVDISCARD_DEFAULT;
@@ -2291,7 +2296,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     } else {
         /* Old 3DS: tdec runs on Core 0 at lower priority than main (prio + 1) so UI/input/GPU
          * preempts SW decode; taud gets Core 1's 30% slice exclusively; treader stays on Core 0. */
-        treader = threadCreate(reader_thread, c, 96 * 1024, prio + 2, -2, false);
+        treader = threadCreate(reader_thread, c, 96 * 1024, prio + 1, -2, false);
         tdec = threadCreate(decoder_thread, c, 192 * 1024, prio + 1, -2, false);
         if (tdec) vp_log("decoder thread on core 0 (SW)");
         if (c->aidx >= 0) {
@@ -2665,7 +2670,7 @@ video_progress:
         /* Retry a busy GPU promptly. Every wait is bounded, including after
          * a backlight change or an APT transition. The media clock still
          * selects the next frame and Citro3D still owns the DMA queue. */
-        svcSleepThread(gpu_wait ? 2000000 : (c->n3ds ? 8000000 : 12000000));
+        svcSleepThread(gpu_wait ? 2000000 : 8000000);
         c->vbl_sum += svcGetSystemTick() - v0;
     }
     ret = 0;
