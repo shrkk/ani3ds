@@ -46,16 +46,6 @@ Captured from `ani3ds.3dsx` running in Old 3DS mode (`Azahar`):
 | **Anime Page** | `A` Play · `Y` Toggle overview/episode info · `X` Scan subtitle availability · `L/R` Jump episode pages |
 | **Playback** | `A` Pause · `B` Stop · `Left/Right` ±10s · `L/R` ±1m (stacks) · `START` Jump to minute · `X` Next episode · `Y` Subtitles on/off · `Up/Down` Sub size · `ZL/ZR` Volume · `SELECT` Bottom screen off/on |
 
-## Tests & Build Verification
-
-Cross-compiled with `devkitARM` + `FFmpeg 5.1` and packaged with `makerom` in GitHub Actions, alongside host unit tests and Address/UndefinedBehaviorSanitizer checks:
-
-### GitHub Actions CI (`host-tests`, `build-3ds`, `package-cia`)
-![GitHub Actions CI passing build and tests](docs/test-ci.png)
-
-### Host Unit & Sanitizer Suite (`make linux-test` + ASan/UBSan)
-![Host unit tests and ASan/UBSan suite passing](docs/test-host.png)
-
 ## Building from Source
 
 Requires `devkitARM`, `libctru`, `citro2d`, `citro3d`, 3DS portlibs (`curl`, `mbedtls`, `zlib`, `libjpeg-turbo`, `libpng`), `makerom`, `bannertool`, and FFmpeg 5.1 built with `deps/build-ffmpeg.sh`:
