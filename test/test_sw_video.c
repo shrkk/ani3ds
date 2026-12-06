@@ -63,6 +63,20 @@ static void test_sw_geom_and_y2r(void)
     assert(sw_video_compute_geom(1280, 720, 1, &g) == 0);
     assert(g.ds2 == 1 && g.pic_w == 640 && g.pic_h == 360 && g.src_w == 640 && g.src_h == 360);
     assert(sw_video_compute_geom(1920, 1080, 1, &g) < 0);
+
+    /* Direct strided Y2R parameters: skip CPU YUV packing when linesize >= src_w */
+    int yg = -1, ug = -1, vg = -1;
+    assert(sw_video_compute_geom(854, 480, 0, &g) == 0);
+    assert(sw_y2r_direct_params(&g, 896, 448, 448, &yg, &ug, &vg) == 1);
+    assert(yg == 40 && ug == 20 && vg == 20);
+    assert(sw_y2r_direct_params(&g, 856, 428, 428, &yg, &ug, &vg) == 1);
+    assert(yg == 0 && ug == 0 && vg == 0);
+    assert(sw_y2r_direct_params(&g, 854, 428, 428, &yg, &ug, &vg) == 0);
+    assert(sw_y2r_direct_params(&g, 32768, 448, 448, &yg, &ug, &vg) == 0);
+    assert(sw_video_compute_geom(480, 270, 0, &g) == 0);
+    assert(sw_y2r_direct_params(&g, 512, 256, 256, &yg, &ug, &vg) == 0);
+    assert(sw_video_compute_geom(1152, 480, 0, &g) == 0);
+    assert(sw_y2r_direct_params(&g, 1152, 576, 576, &yg, &ug, &vg) == 0);
 }
 
 static void test_pack_and_c_fallback(void)

@@ -258,8 +258,9 @@ static void job_go(job_t *j)
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    j->th = threadCreate(job_main, j, 96 * 1024, prio + 1, n3ds ? 2 : -2, false);
-    if (!j->th) j->th = threadCreate(job_main, j, 96 * 1024, prio + 1, -2, false);
+    s32 jprio = n3ds ? prio + 1 : prio + 2;
+    j->th = threadCreate(job_main, j, 96 * 1024, jprio, n3ds ? 2 : -2, false);
+    if (!j->th) j->th = threadCreate(job_main, j, 96 * 1024, jprio, -2, false);
     if (!j->th) { j->rc = -1; snprintf(j->err, sizeof j->err, "cannot start a thread"); j->done = 1; }
 }
 

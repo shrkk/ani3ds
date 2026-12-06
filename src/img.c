@@ -78,8 +78,8 @@ static void kind_max(int kind, int *mw, int *mh)
 {
     switch (kind) {
     case IMG_COVER: *mw = 128; *mh = 192; break;
-    case IMG_BACKDROP: *mw = g_o3ds ? 512 : 800; *mh = g_o3ds ? 256 : 480; break;
-    case IMG_COVER_BG: *mw = g_o3ds ? 256 : 512; *mh = g_o3ds ? 512 : 768; break;
+    case IMG_BACKDROP: *mw = g_o3ds ? 400 : 800; *mh = g_o3ds ? 240 : 480; break;
+    case IMG_COVER_BG: *mw = g_o3ds ? 256 : 512; *mh = g_o3ds ? 256 : 768; break;
     default: *mw = 256; *mh = 128; break;
     }
 }
@@ -293,9 +293,11 @@ void img_init(void)
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     g_o3ds = !n3ds;
-    for (int i = 0; i < NWORK; i++) {
-        g_th[i] = threadCreate(worker, NULL, 96 * 1024, prio + 1, n3ds ? 2 : -2, false);
-        if (!g_th[i]) g_th[i] = threadCreate(worker, NULL, 96 * 1024, prio + 1, -2, false);
+    int nwork = n3ds ? NWORK : 1;
+    s32 wprio = n3ds ? prio + 1 : prio + 2;
+    for (int i = 0; i < nwork; i++) {
+        g_th[i] = threadCreate(worker, NULL, 96 * 1024, wprio, n3ds ? 2 : -2, false);
+        if (!g_th[i]) g_th[i] = threadCreate(worker, NULL, 96 * 1024, wprio, -2, false);
     }
     g_init = 1;
 }

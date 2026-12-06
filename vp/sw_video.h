@@ -45,6 +45,21 @@ static inline int sw_y2r_transfer_lines(int src_w, int src_h)
     return 0;
 }
 
+/* Return 1 when FFmpeg's YUV420P planes can be fed directly to Y2R hardware via
+ * transfer_gap without a CPU pack copy. */
+static inline int sw_y2r_direct_params(const sw_video_geom *g, int y_ls, int u_ls, int v_ls,
+                                       int *y_gap, int *u_gap, int *v_gap)
+{
+    if (!g || g->ds2 || g->pic_h != g->src_h) return 0;
+    int sw = g->src_w, cw = sw / 2;
+    if (y_ls < sw || u_ls < cw || v_ls < cw) return 0;
+    if (y_ls >= 32768 || u_ls >= 32768 || v_ls >= 32768) return 0;
+    if (y_gap) *y_gap = y_ls - sw;
+    if (u_gap) *u_gap = u_ls - cw;
+    if (v_gap) *v_gap = v_ls - cw;
+    return 1;
+}
+
 static inline void sw_pad_plane_row(uint8_t *dst, int pic_cols, int dst_cols)
 {
     if (dst_cols > pic_cols && pic_cols > 0)

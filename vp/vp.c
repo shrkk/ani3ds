@@ -105,10 +105,13 @@ typedef struct {
     int sw_ok, sw_reset, sw_eof_sent, sw_base_skip_loop;
     AVCodecContext *vctx;
     AVFrame *vframe;
+    AVFrame *y2r_frame;
     sw_video_geom sw_geom;
     u8 *sw_yuv; size_t sw_yuv_cap;
-    int y2r_ok;
+    int y2r_ok, y2r_active, y2r_slot;
     Handle y2r_event;
+    double y2r_pts;
+    u64 y2r_t0;
     int nread, low_heap;
     int pw, ph;                 /* padded coded size */
     int ow, oh;                 /* MVD output size */
@@ -773,7 +776,7 @@ static int video_setup_sw(vp_ctx *c, int w, int h, AVStream *st)
         return -1;
     }
     c->vctx->flags2 |= AV_CODEC_FLAG2_FAST;
-    c->sw_base_skip_loop = !c->n3ds ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    c->sw_base_skip_loop = !c->n3ds ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
     c->vctx->skip_loop_filter = c->sw_base_skip_loop;
     c->vctx->thread_count = 1;
     if (avcodec_open2(c->vctx, vc, NULL) < 0) {
@@ -782,10 +785,15 @@ static int video_setup_sw(vp_ctx *c, int w, int h, AVStream *st)
         return -1;
     }
     c->vframe = av_frame_alloc();
-    if (!c->vframe) {
+    c->y2r_frame = av_frame_alloc();
+    if (!c->vframe || !c->y2r_frame) {
+        av_frame_free(&c->vframe);
+        av_frame_free(&c->y2r_frame);
         avcodec_free_context(&c->vctx);
         return -1;
     }
+    c->y2r_active = 0;
+    c->y2r_slot = -1;
     c->pic_w = c->sw_geom.pic_w;
     c->pic_h = c->sw_geom.pic_h;
     c->src_w = c->sw_geom.src_w;
@@ -849,6 +857,7 @@ static u8 *mvd_buf(vp_ctx *c, size_t need)
     if (need > c->mvd_in_cap) {
         if (c->vctx) avcodec_free_context(&c->vctx);
     if (c->vframe) av_frame_free(&c->vframe);
+    if (c->y2r_frame) av_frame_free(&c->y2r_frame);
     if (c->y2r_event) { svcCloseHandle(c->y2r_event); c->y2r_event = 0; }
     if (c->y2r_ok) { y2rExit(); c->y2r_ok = 0; }
     if (c->sw_yuv) linearFree(c->sw_yuv);
@@ -1269,7 +1278,27 @@ static void cache_invalidate_range(void *ptr, size_t bytes)
     if (end > start) svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, start, end - start);
 }
 
-static int sw_y2r_convert(vp_ctx *c, const AVFrame *f, u16 *dst)
+static void sw_y2r_wait_stop(void)
+{
+    Y2RU_StopConversion();
+    for (int i = 0; i < 100; i++) {
+        bool busy = false;
+        if (R_FAILED(Y2RU_IsBusyConversion(&busy)) || !busy) break;
+        svcSleepThread(500000);
+    }
+}
+
+static void sw_y2r_abort(vp_ctx *c)
+{
+    if (!c->y2r_active) return;
+    sw_y2r_wait_stop();
+    if (c->y2r_event) svcClearEvent(c->y2r_event);
+    if (c->y2r_frame) av_frame_unref(c->y2r_frame);
+    c->y2r_active = 0;
+    c->y2r_slot = -1;
+}
+
+static int sw_y2r_start(vp_ctx *c, const AVFrame *f, u16 *dst)
 {
     if (!c->y2r_ok) return -1;
     const sw_video_geom *g = &c->sw_geom;
@@ -1280,14 +1309,15 @@ static int sw_y2r_convert(vp_ctx *c, const AVFrame *f, u16 *dst)
     const u8 *sy, *su, *sv;
     size_t y_bytes = (size_t)sw * sh;
     size_t uv_bytes = (size_t)(sw / 2) * (sh / 2);
-    if (!g->ds2 && g->pic_h == sh &&
-        f->linesize[0] == sw && f->linesize[1] == sw / 2 && f->linesize[2] == sw / 2) {
+    int y_gap = 0, u_gap = 0, v_gap = 0;
+    if (sw_y2r_direct_params(g, f->linesize[0], f->linesize[1], f->linesize[2],
+                             &y_gap, &u_gap, &v_gap)) {
         sy = f->data[0];
         su = f->data[1];
         sv = f->data[2];
-        cache_flush_range(sy, y_bytes);
-        cache_flush_range(su, uv_bytes);
-        cache_flush_range(sv, uv_bytes);
+        cache_flush_range(sy, (size_t)f->linesize[0] * sh);
+        cache_flush_range(su, (size_t)f->linesize[1] * (sh / 2));
+        cache_flush_range(sv, (size_t)f->linesize[2] * (sh / 2));
     } else {
         sw_pack_yuv420p(f->data[0], f->linesize[0],
                         f->data[1], f->linesize[1],
@@ -1316,60 +1346,15 @@ static int sw_y2r_convert(vp_ctx *c, const AVFrame *f, u16 *dst)
     p.alpha = 0xFF;
 
     if (R_FAILED(Y2RU_SetConversionParams(&p)) ||
-        R_FAILED(Y2RU_SetSendingY(sy, (u32)y_bytes, (s16)sw, 0)) ||
-        R_FAILED(Y2RU_SetSendingU(su, (u32)uv_bytes, (s16)(sw / 2), 0)) ||
-        R_FAILED(Y2RU_SetSendingV(sv, (u32)uv_bytes, (s16)(sw / 2), 0)) ||
+        R_FAILED(Y2RU_SetSendingY(sy, (u32)y_bytes, (s16)sw, (s16)y_gap)) ||
+        R_FAILED(Y2RU_SetSendingU(su, (u32)uv_bytes, (s16)(sw / 2), (s16)u_gap)) ||
+        R_FAILED(Y2RU_SetSendingV(sv, (u32)uv_bytes, (s16)(sw / 2), (s16)v_gap)) ||
         R_FAILED(Y2RU_SetReceiving(dst, (u32)dst_bytes, (s16)(sw * 2 * lines), 0)))
         return -1;
 
     svcClearEvent(c->y2r_event);
     if (R_FAILED(Y2RU_StartConversion())) return -1;
-    Result wr = svcWaitSynchronization(c->y2r_event, 200000000ULL);
-    if (R_FAILED(wr) || render_interrupted(c)) {
-        Y2RU_StopConversion();
-        for (int i = 0; i < 100; i++) {
-            bool busy = false;
-            if (R_FAILED(Y2RU_IsBusyConversion(&busy)) || !busy) break;
-            svcSleepThread(500000);
-        }
-        return render_interrupted(c) ? -2 : -1;
-    }
-    cache_invalidate_range(dst, dst_bytes);
     return 0;
-}
-
-static int sw_convert_frame(vp_ctx *c, const AVFrame *f, u16 *dst)
-{
-    if (f->width != c->vpar->width || f->height != c->vpar->height) {
-        vp_log("midstream video size changed (%dx%d -> %dx%d)",
-               c->vpar->width, c->vpar->height, f->width, f->height);
-        worker_fail(c);
-        return -1;
-    }
-    int full = f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVJ422P ||
-               f->color_range == AVCOL_RANGE_JPEG;
-    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
-        int yr = sw_y2r_convert(c, f, dst);
-        if (yr == 0) return 0;
-        if (yr == -2) return -1;
-        sw_yuv420p_to_rgb565_c(f->data[0], f->linesize[0],
-                               f->data[1], f->linesize[1],
-                               f->data[2], f->linesize[2],
-                               &c->sw_geom, full, dst);
-        cache_flush_range(dst, (size_t)c->src_w * c->src_h * 2);
-        return 0;
-    }
-    if (f->format == AV_PIX_FMT_YUV422P || f->format == AV_PIX_FMT_YUVJ422P) {
-        sw_yuv422p_to_rgb565_c(f->data[0], f->linesize[0],
-                               f->data[1], f->linesize[1],
-                               f->data[2], f->linesize[2],
-                               &c->sw_geom, full, dst);
-        cache_flush_range(dst, (size_t)c->src_w * c->src_h * 2);
-        return 0;
-    }
-    vp_log("unsupported video pixel format %d (e.g. 10-bit H.264)", f->format);
-    worker_fail(c);
-    return -1;
 }
 
 static int sw_emit(vp_ctx *c, int slot, double pts)
@@ -1380,7 +1365,6 @@ static int sw_emit(vp_ctx *c, int slot, double pts)
     u32 n = (u32)(c->src_w * c->src_h), h = 2166136261u;
     for (int k = 1; k < 16; k++) {
         u16 *px = o + n / 16 * k + c->src_w / 2;
-        svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, (u32)px & ~31u, 32);
         h ^= *px; h *= 16777619u;
     }
     c->ring_hash[slot] = h;
@@ -1392,24 +1376,123 @@ static int sw_emit(vp_ctx *c, int slot, double pts)
     return 1;
 }
 
+static int sw_y2r_finish(vp_ctx *c)
+{
+    if (!c->y2r_active) return 1;
+    Result wr = svcWaitSynchronization(c->y2r_event, 200000000ULL);
+    int slot = c->y2r_slot;
+    double pts = c->y2r_pts;
+    u64 cp_dt = svcGetSystemTick() - c->y2r_t0;
+    av_frame_unref(c->y2r_frame);
+    c->y2r_active = 0;
+    c->y2r_slot = -1;
+    if (R_FAILED(wr) || render_interrupted(c)) {
+        sw_y2r_wait_stop();
+        if (render_interrupted(c)) return 0;
+        vp_log("y2r:u conversion timed out (%08lx); switching to C fallback", wr);
+        c->y2r_ok = 0;
+        return -1;
+    }
+    c->cp_sum += cp_dt; c->ncp++;
+    if (cp_dt > c->cp_max) c->cp_max = cp_dt;
+    c->nproc++;
+    return sw_emit(c, slot, pts) ? 1 : 0;
+}
+
+static int sw_convert_or_start(vp_ctx *c, AVFrame *f, int slot, double pts)
+{
+    if (f->width != c->vpar->width || f->height != c->vpar->height) {
+        vp_log("midstream video size changed (%dx%d -> %dx%d)",
+               c->vpar->width, c->vpar->height, f->width, f->height);
+        worker_fail(c);
+        return -1;
+    }
+    u16 *dst = c->ring[slot];
+    int full = f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_YUVJ422P ||
+               f->color_range == AVCOL_RANGE_JPEG;
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
+        if (sw_y2r_start(c, f, dst) == 0) {
+            c->y2r_t0 = svcGetSystemTick();
+            c->y2r_slot = slot;
+            c->y2r_pts = pts;
+            av_frame_move_ref(c->y2r_frame, f);
+            c->y2r_active = 1;
+            return 1;
+        }
+        if (render_interrupted(c)) return -1;
+        u64 cp0 = svcGetSystemTick();
+        sw_yuv420p_to_rgb565_c(f->data[0], f->linesize[0],
+                               f->data[1], f->linesize[1],
+                               f->data[2], f->linesize[2],
+                               &c->sw_geom, full, dst);
+        cache_flush_range(dst, (size_t)c->src_w * c->src_h * 2);
+        u64 cp_dt = svcGetSystemTick() - cp0;
+        c->cp_sum += cp_dt; c->ncp++;
+        if (cp_dt > c->cp_max) c->cp_max = cp_dt;
+        return 0;
+    }
+    if (f->format == AV_PIX_FMT_YUV422P || f->format == AV_PIX_FMT_YUVJ422P) {
+        u64 cp0 = svcGetSystemTick();
+        sw_yuv422p_to_rgb565_c(f->data[0], f->linesize[0],
+                               f->data[1], f->linesize[1],
+                               f->data[2], f->linesize[2],
+                               &c->sw_geom, full, dst);
+        cache_flush_range(dst, (size_t)c->src_w * c->src_h * 2);
+        u64 cp_dt = svcGetSystemTick() - cp0;
+        c->cp_sum += cp_dt; c->ncp++;
+        if (cp_dt > c->cp_max) c->cp_max = cp_dt;
+        return 0;
+    }
+    vp_log("unsupported video pixel format %d (e.g. 10-bit H.264)", f->format);
+    worker_fail(c);
+    return -1;
+}
+
 static int sw_drain_frames(vp_ctx *c)
 {
     while (!render_interrupted(c)) {
         for (;;) {
             LightLock_Lock(&c->lock);
-            int full = c->r_count >= c->nslot - 1;
+            int full = c->r_count + c->y2r_active >= c->nslot - 1;
             LightLock_Unlock(&c->lock);
             if (!full || render_interrupted(c)) break;
             svcSleepThread(3000000);
         }
-        if (render_interrupted(c)) return 0;
+        if (render_interrupted(c)) { sw_y2r_abort(c); return 0; }
 
         state_store(&c->dphase, 4);
         int rc = avcodec_receive_frame(c->vctx, c->vframe);
-        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return 0;
+        if (rc == AVERROR_EOF) {
+            if (c->y2r_active && sw_y2r_finish(c) < 0) return -1;
+            return 0;
+        }
+        if (rc == AVERROR(EAGAIN)) {
+            if (c->y2r_active) {
+                LightLock_Lock(&c->lock);
+                int rcount = c->r_count;
+                LightLock_Unlock(&c->lock);
+                if (rcount < 2 && sw_y2r_finish(c) < 0) return -1;
+            }
+            return 0;
+        }
         if (rc < 0) {
+            sw_y2r_abort(c);
             if (c->render_fail++ < 5) vp_log("sw video decode failed %d", rc);
             return -1;
+        }
+
+        double pts = -1.0;
+        if (c->vframe->best_effort_timestamp != AV_NOPTS_VALUE) {
+            pts = c->vframe->best_effort_timestamp * c->vtb - c->start_time;
+            if (pts < 0) pts = 0;
+        }
+
+        if (c->y2r_active) {
+            int fr = sw_y2r_finish(c);
+            if (fr <= 0) {
+                av_frame_unref(c->vframe);
+                return fr < 0 ? -1 : 0;
+            }
         }
 
         LightLock_Lock(&c->lock);
@@ -1417,22 +1500,18 @@ static int sw_drain_frames(vp_ctx *c)
         LightLock_Unlock(&c->lock);
 
         state_store(&c->dphase, 5);
-        u64 cp0 = svcGetSystemTick();
-        int cv = sw_convert_frame(c, c->vframe, c->ring[slot]);
-        u64 cp_dt = svcGetSystemTick() - cp0;
-        c->cp_sum += cp_dt; c->ncp++;
-        if (cp_dt > c->cp_max) c->cp_max = cp_dt;
-
-        double pts = -1.0;
-        if (c->vframe->best_effort_timestamp != AV_NOPTS_VALUE) {
-            pts = c->vframe->best_effort_timestamp * c->vtb - c->start_time;
-            if (pts < 0) pts = 0;
+        int cv = sw_convert_or_start(c, c->vframe, slot, pts);
+        if (cv < 0) {
+            av_frame_unref(c->vframe);
+            return -1;
         }
-        av_frame_unref(c->vframe);
-        if (cv < 0) return -1;
-        c->nproc++;
-        if (!sw_emit(c, slot, pts)) return 0;
+        if (cv == 0) {
+            av_frame_unref(c->vframe);
+            c->nproc++;
+            if (!sw_emit(c, slot, pts)) return 0;
+        }
     }
+    sw_y2r_abort(c);
     return 0;
 }
 
@@ -1454,7 +1533,7 @@ static void sw_decode_packet(vp_ctx *c, AVPacket *p)
     }
     if (c->catching_up) {
         double late = state_load(&c->late_ms) / 1000.0;
-        c->vctx->skip_frame = late > 0.25 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+        c->vctx->skip_frame = late > (!c->n3ds ? 0.08 : 0.25) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
         c->vctx->skip_loop_filter = AVDISCARD_ALL;
     } else {
         c->vctx->skip_frame = AVDISCARD_DEFAULT;
@@ -1580,6 +1659,7 @@ static AVPacket *catch_up_to_keyframe(vp_ctx *c, AVPacket *current)
     late_set(c, 0);
     c->catching_up = 0;
     if (c->sw_ok) {
+        sw_y2r_abort(c);
         avcodec_flush_buffers(c->vctx);
         c->need_key = 1;
         c->sw_eof_sent = 0;
@@ -1595,6 +1675,7 @@ static void decoder_thread(void *arg)
     while (!state_load(&c->quit) && !state_load(&c->fatal)) {
         int request = seek_pending(c);
         if (request) {
+            if (c->sw_ok) sw_y2r_abort(c);
             __atomic_store_n(&c->decoder_parked, request, __ATOMIC_RELEASE);
             svcSleepThread(3000000); continue;
         }
@@ -1605,6 +1686,7 @@ static void decoder_thread(void *arg)
         }
         if (c->sw_reset) {
             c->sw_reset = 0;
+            if (c->sw_ok) sw_y2r_abort(c);
             if (c->vctx) {
                 avcodec_flush_buffers(c->vctx);
                 c->vctx->skip_frame = AVDISCARD_DEFAULT;
@@ -1642,7 +1724,7 @@ static void decoder_thread(void *arg)
                     double late = state_load(&c->late_ms) / 1000.0;
                     if (late > 0.10) c->catching_up = 1;
                     else if (late < 0.03) c->catching_up = 0;
-                    if (late > 1.0 && !c->need_key) p = catch_up_to_keyframe(c, p);
+                    if (late > ((c->sw_ok && !c->n3ds) ? 0.6 : 1.0) && !c->need_key) p = catch_up_to_keyframe(c, p);
                     if (c->catching_up && !c->need_key && pkt_disposable(c, p)) {
                         c->n_skipped_dec++;
                         past_keep(c, &c->pv, p);
@@ -1664,6 +1746,7 @@ static void decoder_thread(void *arg)
             }
         }
         if (!did) {
+            if (c->sw_ok && c->y2r_active && sw_y2r_finish(c) < 0) break;
             if (state_load(&c->reader_eof) && !state_load(&c->decoder_done)) {
                 LightLock_Lock(&c->lock);
                 int empty = !c->vq.count;
@@ -1693,6 +1776,7 @@ static void decoder_thread(void *arg)
             svcSleepThread(2000000);
         }
     }
+    if (c->sw_ok) sw_y2r_abort(c);
     if (c->mvd_ok) { state_store(&c->dphase, 8); mvdstdExit(); c->mvd_ok = 0; }
 }
 
@@ -2255,7 +2339,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         /* lid closed: pause right away and ignore the buttons (the shoulder buttons can still be
          * pressed and would skip). The console does not always go to sleep with the lid shut - it
          * kept playing unseen. After opening, A continues as after any pause. */
-        if ((c->loops & 3) == 0) {
+        if ((c->loops & 15) == 0) {
             u8 open = 1;
             if (R_SUCCEEDED(PTMU_GetShellState(&open))) lid_closed = !open;
         }
@@ -2581,7 +2665,7 @@ video_progress:
         /* Retry a busy GPU promptly. Every wait is bounded, including after
          * a backlight change or an APT transition. The media clock still
          * selects the next frame and Citro3D still owns the DMA queue. */
-        svcSleepThread(gpu_wait ? 2000000 : 8000000);
+        svcSleepThread(gpu_wait ? 2000000 : (c->n3ds ? 8000000 : 12000000));
         c->vbl_sum += svcGetSystemTick() - v0;
     }
     ret = 0;
@@ -2632,6 +2716,7 @@ out:
     }
     if (c->vctx) avcodec_free_context(&c->vctx);
     if (c->vframe) av_frame_free(&c->vframe);
+    if (c->y2r_frame) av_frame_free(&c->y2r_frame);
     if (c->y2r_event) { svcCloseHandle(c->y2r_event); c->y2r_event = 0; }
     if (c->y2r_ok) { y2rExit(); c->y2r_ok = 0; }
     if (c->sw_yuv) linearFree(c->sw_yuv);
