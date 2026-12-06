@@ -11,7 +11,7 @@ CABUNDLE  ?= /root/3ds-rc/netsurf/upstream/netsurf/resources/ca-bundle
 OUT       := build
 
 ARCH      := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
-CFLAGS    := -std=gnu11 -O3 -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEBUG -D_GNU_SOURCE \
+CFLAGS    := -std=gnu11 -O3 -fomit-frame-pointer -fno-math-errno -g -ffunction-sections -fdata-sections $(ARCH) -D__3DS__ -DNDEBUG -D_GNU_SOURCE \
              -I$(DEVKITPRO)/libctru/include -I$(DEVKITPRO)/portlibs/3ds/include -Isrc -Ivp -I$(FFMPEG)/include \
              -Wall -Wno-unused-parameter -Wno-format-truncation
 LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,--wrap=mbedtls_ssl_handshake -Wl,-Map,$(OUT)/ani3ds.map \
@@ -78,6 +78,8 @@ linux-test:
 	$(OUT)/avcc-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/http-range-test test/test_http_range.c
 	$(OUT)/http-range-test
+	gcc -O1 -g -Wall -Wextra -o $(OUT)/cabac-armv6k-refill-test test/test_cabac_armv6k_refill.c
+	$(OUT)/cabac-armv6k-refill-test
 
 clean:
 	rm -rf $(OUT)

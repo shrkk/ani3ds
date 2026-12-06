@@ -1,0 +1,33 @@
+--- a/libavcodec/arm/cabac.h
++++ b/libavcodec/arm/cabac.h
+@@ -20,7 +20,7 @@
+ #define AVCODEC_ARM_CABAC_H
+ 
+ #include "config.h"
+-#if HAVE_ARMV6T2_INLINE
++#if HAVE_ARMV6T2_INLINE || (HAVE_ARMV6_INLINE && !CONFIG_THUMB && !defined(__thumb__))
+ 
+ #include "libavutil/attributes.h"
+ #include "libavutil/internal.h"
+@@ -78,8 +78,13 @@ static av_always_inline int get_cabac_inline_arm(CABACContext *c,
+         "lsr        %[r_c]        , %[r_c]      , #15           \n\t"
+         "lsr        %[tmp]        , %[tmp]      , #15           \n\t"
+         "ldrb       %[r_c]        , [%[r_b], %[r_c]]            \n\t"
++#if HAVE_ARMV6T2_INLINE
+         "movw       %[r_b]        , #0xFFFF                     \n\t"
+         "sub        %[tmp]        , %[tmp]      , %[r_b]        \n\t"
++#else
++        "sub        %[tmp]        , %[tmp]      , #0x10000      \n\t"
++        "add        %[tmp]        , %[tmp]      , #1            \n\t"
++#endif
+         "rsb        %[r_c]        , %[r_c]      , #7            \n\t"
+         "lsl        %[tmp]        , %[tmp]      , %[r_c]        \n\t"
+         "add        %[low]        , %[low]      , %[tmp]        \n\t"
+@@ -103,6 +108,6 @@ static av_always_inline int get_cabac_inline_arm(CABACContext *c,
+ 
+     return bit & 1;
+ }
+-#endif /* HAVE_ARMV6T2_INLINE */
++#endif /* HAVE_ARMV6T2_INLINE || (HAVE_ARMV6_INLINE && !CONFIG_THUMB && !defined(__thumb__)) */
+ 
+ #endif /* AVCODEC_ARM_CABAC_H */

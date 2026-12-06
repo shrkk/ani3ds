@@ -10,13 +10,21 @@ OUT=${FFMPEG_OUT:-/root/3ds-rc/player/ffmpeg-3ds}
 # Use the repository's protocol source, including for a fresh CI checkout.
 cp "$ROOT/deps/ffmpeg/pbnet.c" "$SRC/libavformat/pbnet.c"
 cd "$SRC"
+# Enable FFmpeg's ARM inline CABAC decoder on ARMv6K (no ARMv6T2 movw) to
+# avoid falling back to generic C get_cabac_inline + out-of-line refill2.
+if ! grep -q "HAVE_ARMV6_INLINE" libavcodec/arm/cabac.h; then
+  patch -p1 < "$ROOT/deps/ffmpeg/0001-arm-cabac-armv6k.patch"
+fi
 # FFmpeg 5.1 predates GCC 14+ treating legacy incompatible-pointer warnings
 # as errors. ARM newlib uses long for int32_t, unlike several upstream int
 # declarations. Preserve the warnings and disable type-based alias assumptions
 # only in the third-party build; Ani3DS itself keeps strict compiler diagnostics.
+# Keep safe bitstream reader enabled (untrusted HLS packets) and avoid -flto
+# across 3dsx.specs + --wrap=mbedtls_ssl_handshake; -fomit-frame-pointer frees
+# r11 as a GPR in register-heavy H.264 inner loops (e.g. decode_mb_cabac).
 ./configure --enable-cross-compile --cross-prefix=arm-none-eabi- --prefix="$OUT" \
   --cpu=armv6k --arch=arm --target-os=none \
-  --extra-cflags="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__ -std=gnu11 -Wno-error=incompatible-pointer-types -fno-strict-aliasing -O3 -ffunction-sections -fdata-sections" \
+  --extra-cflags="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__ -std=gnu11 -Wno-error=incompatible-pointer-types -fno-strict-aliasing -O3 -fomit-frame-pointer -fno-math-errno -ffunction-sections -fdata-sections" \
   --extra-ldflags="-specs=3dsx.specs -mfloat-abi=hard -mtp=soft -L$DEVKITPRO/libctru/lib" --extra-libs="-lctru -lm" \
   --disable-everything --disable-programs --disable-doc --disable-avdevice --disable-postproc --disable-swscale \
   --disable-network --disable-pthreads --disable-w32threads --disable-os2threads --enable-asm --enable-inline-asm \
