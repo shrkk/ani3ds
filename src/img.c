@@ -11,6 +11,10 @@
 #include "img.h"
 #include "net.h"
 #include "thread_cfg.h"
+#include "gpu_ui_opt.h"
+
+_Static_assert(IMG_COVER == 0 && IMG_BACKDROP == 1 && IMG_STILL == 2 && IMG_COVER_BG == 3,
+               "img kind enum mismatch");
 
 #define NENT 200
 #define NWORK 2
@@ -30,7 +34,7 @@ typedef struct {
     u8 fails;
     u8 *raw;                /* the downloaded file */
     size_t nraw;
-    u32 *pix;               /* decoded and tiled, waiting for the main thread */
+    u16 *pix;               /* decoded and tiled 16-bit texture, waiting for the main thread */
     int tw, th, iw, ih;
     C3D_Tex tex;
     Tex3DS_SubTexture sub;
@@ -157,43 +161,25 @@ static u8 *shrink(const u8 *s, int comp, int *w, int *h, int mw, int mh)
     return o;
 }
 
-/* into the GPU's tiled RGBA8 layout (8x8 tiles, Morton order inside). Covers get rounded corners;
- * one extra row and column repeat the edge so filtering at the border does not pull in black. */
-static u32 *to_tex(const u8 *src, int comp, int w, int h, int kind, int *otw, int *oth)
+/* into the GPU's tiled 16-bit layout (8x8 tiles, Morton order inside): RGB5A1 for covers/stills
+ * (1-bit rounded corners / PNG transparency) and RGB565 for opaque backdrops. One extra row and
+ * column repeat the edge so filtering at the border does not pull in black. */
+static u16 *to_tex(const u8 *src, int comp, int w, int h, int kind, int *otw, int *oth)
 {
+    if (w <= 0 || h <= 0) return NULL;
     int tw = 8, th = 8;
     while (tw < w) tw <<= 1;
     while (th < h) th <<= 1;
-    u32 *pix = calloc((size_t)tw * th, 4);
+    u16 *pix = calloc((size_t)tw * th, 2);
     if (!pix) return NULL;
-    float r = kind == IMG_COVER ? w * 0.07f : 0;
-    for (int y = 0; y < th && y <= h; y++) {
-        int sy = y < h ? y : h - 1;
-        for (int x = 0; x < tw && x <= w; x++) {
-            int sx = x < w ? x : w - 1;
-            const u8 *p = src + ((size_t)sy * w + sx) * comp;
-            u32 a = comp == 4 ? p[3] : 255;
-            if (r > 0) {
-                float fx = sx + 0.5f, fy = sy + 0.5f, dx = 0, dy = 0;
-                if (fx < r) dx = r - fx; else if (fx > w - r) dx = fx - (w - r);
-                if (fy < r) dy = r - fy; else if (fy > h - r) dy = fy - (h - r);
-                if (dx > 0 && dy > 0) {
-                    float cov = r - sqrtf(dx * dx + dy * dy) + 0.5f;
-                    if (cov <= 0) a = 0;
-                    else if (cov < 1) a = (u32)(a * cov);
-                }
-            }
-            int i = ((y >> 3) * (tw >> 3) + (x >> 3)) * 64 +
-                    ((x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3));
-            pix[i] = (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | a;
-        }
-    }
+    float r = kind == IMG_COVER ? w * 0.07f : 0.0f;
+    gpu_tile_rgba_to_16(src, comp, w, h, tw, th, r, gpu_img_is_rgb5a1(kind), pix);
     *otw = tw;
     *oth = th;
     return pix;
 }
 
-static u32 *decode(const u8 *d, size_t n, int kind, int *tw, int *th, int *iw, int *ih)
+static u16 *decode(const u8 *d, size_t n, int kind, int *tw, int *th, int *iw, int *ih)
 {
     int mw, mh, w = 0, h = 0, comp = 3;
     kind_max(kind, &mw, &mh);
@@ -207,7 +193,7 @@ static u32 *decode(const u8 *d, size_t n, int kind, int *tw, int *th, int *iw, i
         px = s;
         if (!px) return NULL;
     }
-    u32 *t = to_tex(px, comp, w, h, kind, tw, th);
+    u16 *t = to_tex(px, comp, w, h, kind, tw, th);
     free(px);
     *iw = w;
     *ih = h;
@@ -262,7 +248,7 @@ static void worker(void *arg)
             nraw = ngot;
         }
         int tw = 0, th = 0, iw = 0, ih = 0;
-        u32 *pix = raw ? decode(raw, nraw, kind, &tw, &th, &iw, &ih) : NULL;
+        u16 *pix = raw ? decode(raw, nraw, kind, &tw, &th, &iw, &ih) : NULL;
 
         LightLock_Lock(&g_lock);
         if (got) {
@@ -387,23 +373,31 @@ const C2D_Image *img_get(const char *url, int kind, float *alpha)
 void img_frame(void) { g_frame++; g_fade = 0; }
 int img_fading(void) { return g_fade; }
 
+static GPU_TEXCOLOR img_tex_fmt(int kind)
+{
+    return gpu_img_is_rgb5a1(kind) ? GPU_RGB5A1 : GPU_RGB565;
+}
+
 int img_poll(void)
 {
     if (!g_init) return 0;
     int n = 0;
     LightLock_Lock(&g_lock);
     if (g_new) {
-        g_new = 0;
+        int limit = img_poll_upload_limit(g_o3ds, NENT);
+        int more = 0;
         for (int i = 0; i < NENT; i++) {
             ent_t *e = &g_e[i];
             if (e->state != E_DECODED) continue;
-            if (g_stop || !C3D_TexInit(&e->tex, e->tw, e->th, GPU_RGBA8)) {
+            if (n >= limit) { more = 1; break; }
+            if (g_stop || !C3D_TexInit(&e->tex, e->tw, e->th, img_tex_fmt(e->kind))) {
                 free(e->pix);
                 e->pix = NULL;
                 e->state = g_stop ? E_IDLE : E_FAILED;
                 continue;
             }
-            memcpy(e->tex.data, e->pix, (size_t)e->tw * e->th * 4);
+            size_t bytes = gpu_tex_bytes_16bpp(e->tw, e->th);
+            memcpy(e->tex.data, e->pix, bytes);
             C3D_TexFlush(&e->tex);
             C3D_TexSetFilter(&e->tex, GPU_LINEAR, GPU_LINEAR);
             C3D_TexSetWrap(&e->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
@@ -419,9 +413,10 @@ int img_poll(void)
             e->img.subtex = &e->sub;
             e->shown = osGetTime();
             e->state = E_READY;
-            g_tex += (size_t)e->tw * e->th * 4;
+            g_tex += bytes;
             n++;
         }
+        g_new = more;
     }
     while (g_tex > tex_budget()) {   /* GPU copies not drawn in the last frames, oldest first */
         ent_t *o = NULL;
@@ -431,7 +426,7 @@ int img_poll(void)
         }
         if (!o) break;
         C3D_TexDelete(&o->tex);
-        g_tex -= (size_t)o->tw * o->th * 4;
+        g_tex -= gpu_tex_bytes_16bpp(o->tw, o->th);
         o->state = E_IDLE;
     }
     raw_budget(raw_budget_cap());
@@ -444,6 +439,7 @@ void img_drop_textures(void)
     if (!g_init) return;
     LightLock_Lock(&g_lock);
     g_stop = 1;
+    g_new = 0;
     for (int i = 0; i < NENT; i++) {
         ent_t *e = &g_e[i];
         if (e->state == E_READY) { C3D_TexDelete(&e->tex); e->state = E_IDLE; }

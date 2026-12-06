@@ -82,6 +82,8 @@ linux-test:
 	$(OUT)/thread-cfg-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/cabac-armv6k-refill-test test/test_cabac_armv6k_refill.c
 	$(OUT)/cabac-armv6k-refill-test
+	gcc -O1 -g -Wall -Wextra -Isrc -o $(OUT)/gpu-ui-opt-test test/test_gpu_ui_opt.c -lm
+	$(OUT)/gpu-ui-opt-test
 
 clean:
 	rm -rf $(OUT)
