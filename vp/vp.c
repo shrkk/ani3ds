@@ -282,29 +282,11 @@ static char *url_join(const char *base, const char *rel)
     return copy;
 }
 
-static int attr_int(const char *line, const char *key)
-{
-    const char *p = strstr(line, key);
-    return p ? atoi(p + strlen(key)) : 0;
-}
-static int attr_str(const char *line, const char *key, char *out, size_t cap)
-{
-    const char *p = strstr(line, key);
-    out[0] = 0;
-    if (!p) return 0;
-    p += strlen(key);
-    size_t n = 0;
-    if (*p == '"') { p++; while (*p && *p != '"' && n + 1 < cap) out[n++] = *p++; }
-    else while (*p && *p != ',' && *p != '\r' && *p != '\n' && n + 1 < cap) out[n++] = *p++;
-    out[n] = 0;
-    return 1;
-}
-
 /* For an HLS master playlist, choose one H.264 variant up to vp_max_h (480p, or
  * 720p; MVD can not do 1080p) and build a small master that only
  * contains it (and its audio rendition), so ffmpeg does not probe every
  * quality level. Returns a URL to open (data: or http) or NULL = use as is. */
-static char *hls_choose(const char *url)
+static char *hls_choose(const char *url, int n3ds)
 {
     long st = 0;
     const char *base = vp_master_url && vp_master_url[0] ? vp_master_url : url;
@@ -314,70 +296,36 @@ static char *hls_choose(const char *url)
         free(txt);
         return vp_master_text && strcmp(base, url) ? strdup(base) : NULL;
     }
-    char *audio_txt = strdup(txt);
-    if (!audio_txt) { free(txt); return NULL; }
-    char best_uri[2048] = "", best_audio[128] = "";
-    int best_score = -1, best_bw = 0;
+    ani_hls_choice_t choice;
+    if (!ani_hls_pick_variant(txt, vp_max_h, n3ds, &choice)) {
+        free(txt);
+        vp_log("hls: no H.264 variant in master playlist");
+        return NULL;
+    }
+    char *vuri = url_join(base, choice.uri);
+    if (!vuri) { free(txt); return NULL; }
+    vp_log("hls: picked variant (score %d, %d bps)", choice.score, choice.bandwidth);
+    if (!choice.audio[0]) { free(txt); return vuri; }
+
+    /* the variant has a separate audio rendition: find its URI */
+    char aurl[2048] = "";
     char *save = NULL;
     char *line = strtok_r(txt, "\n", &save);
-    char inf[1024] = "";
-    int have_inf = 0;
-    /* first pass: variants */
+    int best_def = -1;
     while (line) {
         size_t L = strlen(line);
         if (L && line[L - 1] == '\r') line[L - 1] = 0;
-        if (!strncmp(line, "#EXT-X-STREAM-INF:", 18)) { snprintf(inf, sizeof inf, "%s", line); have_inf = 1; }
-        else if (have_inf && line[0] && line[0] != '#') {
-            char codecs[256], res[32], audio[128];
-            attr_str(inf, "CODECS=", codecs, sizeof codecs);
-            attr_str(inf, "RESOLUTION=", res, sizeof res);
-            attr_str(inf, "AUDIO=", audio, sizeof audio);
-            int bw = attr_int(inf, "BANDWIDTH=");
-            int w = 0, h = 0;
-            if (res[0]) sscanf(res, "%dx%d", &w, &h);
-            int h264 = !codecs[0] || strstr(codecs, "avc1") || strstr(codecs, "avc3");
-            int bad = strstr(codecs, "hvc1") || strstr(codecs, "hev1") || strstr(codecs, "av01") || strstr(codecs, "vp09") || strstr(codecs, "dvh");
-            if (h264 && !bad) {
-                /* prefer the largest variant up to vp_max_h; otherwise the smallest one */
-                int fits = !h || ani_variant_fits(w, h, vp_max_h);
-                int score = (h && fits) ? 100000 + h : (h ? 50000 - h : 1000 + bw / 1000);
-                if (score > best_score || (score == best_score && bw > best_bw)) {
-                    best_score = score; best_bw = bw;
-                    snprintf(best_uri, sizeof best_uri, "%s", line);
-                    snprintf(best_audio, sizeof best_audio, "%s", audio);
-                }
+        if (!strncmp(line, "#EXT-X-MEDIA:", 13) && strstr(line, "TYPE=AUDIO")) {
+            char grp[128], u[2048];
+            ani_hls_attr_str(line, "GROUP-ID=", grp, sizeof grp);
+            if (!strcmp(grp, choice.audio) && ani_hls_attr_str(line, "URI=", u, sizeof u) && u[0]) {
+                int def = strstr(line, "DEFAULT=YES") ? 1 : 0;
+                if (def > best_def) { best_def = def; snprintf(aurl, sizeof aurl, "%s", u); }
             }
-            have_inf = 0;
         }
         line = strtok_r(NULL, "\n", &save);
     }
     free(txt);
-    if (!best_uri[0]) { free(audio_txt); vp_log("hls: no H.264 variant in master playlist"); return NULL; }
-    char *vuri = url_join(base, best_uri);
-    if (!vuri) { free(audio_txt); return NULL; }
-    vp_log("hls: picked variant (score %d, %d bps)", best_score, best_bw);
-    if (!best_audio[0]) { free(audio_txt); return vuri; }
-
-    /* the variant has a separate audio rendition: find its URI */
-    txt = audio_txt;
-    char aurl[2048] = "";
-    if (txt) {
-        save = NULL;
-        line = strtok_r(txt, "\n", &save);
-        int best_def = -1;
-        while (line) {
-            if (!strncmp(line, "#EXT-X-MEDIA:", 13) && strstr(line, "TYPE=AUDIO")) {
-                char grp[128], u[2048];
-                attr_str(line, "GROUP-ID=", grp, sizeof grp);
-                if (!strcmp(grp, best_audio) && attr_str(line, "URI=", u, sizeof u) && u[0]) {
-                    int def = strstr(line, "DEFAULT=YES") ? 1 : 0;
-                    if (def > best_def) { best_def = def; snprintf(aurl, sizeof aurl, "%s", u); }
-                }
-            }
-            line = strtok_r(NULL, "\n", &save);
-        }
-        free(txt);
-    }
     if (!aurl[0]) return vuri;   /* audio is muxed into the variant */
     char *aabs = url_join(base, aurl);
     if (!aabs) { free(vuri); return NULL; }
@@ -385,7 +333,7 @@ static char *hls_choose(const char *url)
     char *m3u = malloc(cap);
     snprintf(m3u, cap,
              "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%s\"\n"
-             "#EXT-X-STREAM-INF:BANDWIDTH=%d,AUDIO=\"a\"\n%s\n", aabs, best_bw ? best_bw : 1000000, vuri);
+             "#EXT-X-STREAM-INF:BANDWIDTH=%d,AUDIO=\"a\"\n%s\n", aabs, choice.bandwidth ? choice.bandwidth : 1000000, vuri);
     free(vuri); free(aabs);
     size_t len = strlen(m3u);
     size_t b64 = AV_BASE64_SIZE(len);
@@ -2127,7 +2075,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     const char *path_end = url + strcspn(url, "?#");
     int is_m3u8 = path_end - url > 5 && !strncmp(path_end - 5, ".m3u8", 5);
     if (is_m3u8 || strstr(url, "m3u8")) {
-        open_url = hls_choose(url);
+        open_url = hls_choose(url, c->n3ds);
         ifmt = av_find_input_format("hls");
     }
     if (vp_net_should_abort()) { snprintf(err, errlen, "stream opening interrupted"); goto out; }
