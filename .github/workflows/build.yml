@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          make -j"$(nproc)" build/ani3ds.elf build/ani3ds.smdh build/ani3ds.bnr build/romfs/ca-bundle \
+          make -j"$(nproc)" build/ani3ds.elf build/ani3ds.3dsx build/ani3ds.smdh build/ani3ds.bnr build/romfs/ca-bundle \
             FFMPEG="$RUNNER_TEMP/ani3ds-deps/ffmpeg-3ds" \
             BANNERTOOL="$RUNNER_TEMP/ani3ds-tools/bannertool" \
             CABUNDLE=/etc/ssl/certs/ca-certificates.crt
@@ -96,6 +96,7 @@ jobs:
           name: cia-inputs-${{ github.sha }}
           path: |
             build/ani3ds.elf
+            build/ani3ds.3dsx
             build/ani3ds.smdh
             build/ani3ds.bnr
             build/romfs/ca-bundle
@@ -148,12 +149,13 @@ jobs:
           "$RUNNER_TEMP/ani3ds-tools/makerom" -f cia -elf ani3ds.elf -rsf ../3ds/ani3ds.rsf -icon ani3ds.smdh -banner ani3ds.bnr -o ani3ds.cia
           test -s ani3ds.cia
           sha256sum ani3ds.cia > SHA256SUMS.txt
-      - name: Upload CIA (not a release)
+      - name: Upload CIA and 3DSX (not a release)
         uses: actions/upload-artifact@v4
         with:
           name: ani3ds-${{ github.sha }}
           path: |
             build/ani3ds.cia
+            build/ani3ds.3dsx
             build/SHA256SUMS.txt
             build/toolchain-versions.txt
           if-no-files-found: error
