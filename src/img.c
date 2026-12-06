@@ -375,7 +375,7 @@ int img_fading(void) { return g_fade; }
 
 static GPU_TEXCOLOR img_tex_fmt(int kind)
 {
-    return gpu_img_is_rgb5a1(kind) ? GPU_RGB5A1 : GPU_RGB565;
+    return gpu_img_is_rgb5a1(kind) ? GPU_RGBA5551 : GPU_RGB565;
 }
 
 int img_poll(void)
