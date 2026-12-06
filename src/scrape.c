@@ -714,21 +714,18 @@ static int master_fit(const char *m3u, int maxq, int *wout)
     char inf[1024] = "";
     for (const char *l = m3u; *l;) {
         const char *e = l + strcspn(l, "\r\n");
-        size_t L = e - l;
-        if (L > 18 && !strncmp(l, "#EXT-X-STREAM-INF:", 18)) { snprintf(inf, sizeof inf, "%.*s", (int)L, l); have_inf = 1; }
-        else if (have_inf && L && l[0] != '#') {
+        size_t L = (size_t)(e - l);
+        if (L > 18 && !strncmp(l, "#EXT-X-STREAM-INF:", 18)) {
+            snprintf(inf, sizeof inf, "%.*s", (int)(L < sizeof inf - 1 ? L : sizeof inf - 1), l);
+            have_inf = 1;
+        } else if (have_inf && L && l[0] != '#') {
             any = 1;
             have_inf = 0;
-            const char *c = strstr(inf, "CODECS=\"");
-            char codecs[256] = "";
-            if (c) { c += 8; snprintf(codecs, sizeof codecs, "%.*s", (int)strcspn(c, "\""), c); }
-            int h264 = !codecs[0] || strstr(codecs, "avc1") || strstr(codecs, "avc3");
-            if (strstr(codecs, "hvc1") || strstr(codecs, "hev1") || strstr(codecs, "av01") || strstr(codecs, "vp09")) h264 = 0;
             int w = 0, h = 0;
-            const char *r = strstr(inf, "RESOLUTION=");
-            if (r) sscanf(r + 11, "%dx%d", &w, &h);
-            if (!h) h = 1;   /* unknown size: the player decides */
-            if (h264 && ani_variant_fits(w, h, maxq) && h > best) { best = h; bw = w; }
+            if (ani_hls_parse_inf(inf, &w, &h, NULL, NULL, 0)) {
+                if (!h) h = 1;   /* unknown size: the player decides */
+                if (ani_variant_fits(w, h, maxq) && h > best) { best = h; bw = w; }
+            }
         }
         l = *e ? e + 1 : e;
         if (*l == '\n') l++;
@@ -786,21 +783,27 @@ int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
             if (mirror && !strcmp(mirror->provider, s->provider) &&
                 !strcmp(mirror->referer, s->referer) &&
                 !strcmp(mirror->origin, s->origin)) continue;
-            int duplicate = 0;
+            int duplicate_failed = 0, duplicate_rejected = 0;
             for (int j = 0; j < i; j++)
-                if ((v[j].height == -3 || v[j].height == -2) &&
-                    !strcmp(v[j].url, s->url) &&
+                if (!strcmp(v[j].url, s->url) &&
                     !strcmp(v[j].referer, s->referer) &&
-                    !strcmp(v[j].origin, s->origin))
-                    duplicate = 1;
-            if (duplicate) { s->height = -3; continue; }
+                    !strcmp(v[j].origin, s->origin)) {
+                    if (v[j].height == -3 || v[j].height == -2) duplicate_failed = 1;
+                    else if (v[j].height == -1) duplicate_rejected = 1;
+                }
+            if (duplicate_failed) { s->height = -3; continue; }
+            if (duplicate_rejected) { s->height = -1; continue; }
             if (!s->hls && s->height > ani_max_height_slack(maxq)) s->height = -1;
             if (!s->height) {
-                if (probes == 8) { chosen = best >= 0 ? best : -2; goto done; }
+                int need_net = s->hls && !s->master;
+                if (need_net && probes == 8) { chosen = best >= 0 ? best : -2; goto done; }
                 s->height = probe(s, maxq, client);
-                probes++;
+                if (need_net) probes++;
             }
-            if (s->height == -1) { mirror = s; continue; }
+            /* Only a mirror with a fitting variant establishes the provider's qualities;
+             * a mirror rejected only for exceeding maxq must not hide a sibling mirror
+             * on the same provider that actually offers <= maxq. */
+            if (s->height == -1) continue;
             if (s->height >= maxq) { chosen = i; goto done; }
             if (s->height > 0) {
                 mirror = s;
