@@ -78,6 +78,8 @@ linux-test:
 	$(OUT)/avcc-test
 	gcc -O1 -g -Wall -Wextra -o $(OUT)/http-range-test test/test_http_range.c
 	$(OUT)/http-range-test
+	gcc -O1 -g -Wall -Wextra -Isrc -o $(OUT)/gpu-ui-opt-test test/test_gpu_ui_opt.c -lm
+	$(OUT)/gpu-ui-opt-test
 
 clean:
 	rm -rf $(OUT)

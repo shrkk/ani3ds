@@ -30,6 +30,7 @@
 #include <citro2d.h>
 #include "vp.h"
 #include "overlay.h"
+#include "gpu_ui_opt.h"
 
 #define TOP_W 400
 #define TOP_H 240
@@ -172,6 +173,7 @@ typedef struct {
     u16 *stage;                 /* tile columns cut out of the frame (contiguous), per tile */
     Tex3DS_SubTexture rsub[16];
     int stex_ok, srows, gpu_ok;
+    int cleared, sub_prev_rows;
     u64 cp_sum, cp_max, dec_sum, dec_max; int ncp, ndec;   /* debug timing: frame copy, packet decode */
     double av_sum, av_min, av_max; int nav;               /* debug: audio clock minus shown frame time */
     int late_ms;                /* atomic, signed milliseconds; ARM11 cannot atomically share a double */
@@ -1818,19 +1820,29 @@ static void audio_thread(void *arg)
 /* ------------------------------------------------------------------ display */
 static void sub_upload(vp_ctx *c, const u8 *m, int rows)
 {
+    if (rows < 0) rows = 0;
+    if (rows > 128) rows = 128;
+    size_t clear_bytes = vp_sub_clear_bytes(rows, c->sub_prev_rows);
+    if (!clear_bytes) {
+        c->sub_prev_rows = 0;
+        return;
+    }
     u32 *d = (u32 *)c->stex.data;
-    memset(d, 0, 512 * 128 * 4);
-    for (int y = 0; y < rows && y < 128; y++) {
-        int rb = (y >> 3) * 64 * 64 + (((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3));
-        for (int x = 0; x < 400; x++) {
-            u8 v = m[y * 400 + x];
-            if (!v) continue;
-            /* white text over a black outline, both with coverage as alpha (anti-aliased edges) */
-            u32 t = v >> 4, o = v & 15, a = t > o ? t : o, g = 255 * t / a;
-            int i = rb + (x >> 3) * 64 + ((x & 1) | ((x & 2) << 1) | ((x & 4) << 2));
-            d[i] = g << 24 | g << 16 | g << 8 | a * 17;
+    memset(d, 0, clear_bytes);
+    if (m) {
+        for (int y = 0; y < rows; y++) {
+            size_t rb = gpu_morton_row_base(y, 512);
+            for (int x = 0; x < 400; x++) {
+                u8 v = m[y * 400 + x];
+                if (!v) continue;
+                /* white text over a black outline, both with coverage as alpha (anti-aliased edges) */
+                u32 t = v >> 4, o = v & 15, a = t > o ? t : o, g = 255 * t / a;
+                size_t i = rb + gpu_morton_col_off(x);
+                d[i] = g << 24 | g << 16 | g << 8 | a * 17;
+            }
         }
     }
+    c->sub_prev_rows = (m && rows > 0) ? rows : 0;
     C3D_TexFlush(&c->stex);
 }
 
@@ -1857,7 +1869,10 @@ static int gpu_draw(vp_ctx *c, int slot, double pts)
             GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
             GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     }
-    C2D_TargetClear(c->target, C2D_Color32(0, 0, 0, 255));
+    if (vp_should_clear_target(c->vis_w, c->vis_h, TOP_W, TOP_H, c->cleared)) {
+        C2D_TargetClear(c->target, C2D_Color32(0, 0, 0, 255));
+        if (c->cleared < 2) c->cleared++;
+    }
     C2D_SceneBegin(c->target);
     float sx = (float)c->vis_w / c->pic_w, sy = (float)c->vis_h / c->pic_h;
     /* plain bilinear filtering only looks at 2x2 source pixels per screen pixel: shrinking 2-3x
@@ -1894,9 +1909,13 @@ static int gpu_draw(vp_ctx *c, int slot, double pts)
 }
 static void clear_top(int scr_w)
 {
+    _Static_assert(GSP_RGBA8_OES == 0 && GSP_BGR8_OES == 1 &&
+                   GSP_RGB565_OES == 2 && GSP_RGB5A1_OES == 3 && GSP_RGBA4_OES == 4,
+                   "GSPGPU_FramebufferFormat enum mismatch");
+    size_t bytes = gpu_fb_clear_bytes(scr_w, TOP_H, gpu_gsp_fmt_bpp((int)gfxGetScreenFormat(GFX_TOP)));
     for (int i = 0; i < 2; i++) {
         u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-        memset(fb, 0, scr_w * TOP_H * 3);
+        memset(fb, 0, bytes);
         gfxFlushBuffers();
         gfxSwapBuffers();
         gspWaitForVBlank();
@@ -2095,6 +2114,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     char *open_url = NULL;
     GSPGPU_FramebufferFormat old_fmt = gfxGetScreenFormat(GFX_TOP);
     bool old_3d = gfxIs3D();
+    int fmt_changed = 0;
     err[0] = 0;
     if (!c) { snprintf(err, errlen, "out of memory"); return -1; }
     LightLock_Init(&c->lock);
@@ -2253,8 +2273,9 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
                (unsigned long)(fr >> 10), (unsigned long)(__ctru_heap_size >> 10), (unsigned long)(linearSpaceFree() >> 10),
                (unsigned long)(c->cap_ahead >> 10), (unsigned long)(c->cap_past >> 10));
     }
-    /* top screen: double buffered, 2D, drawn by the GPU */
-    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);   /* citro2d renders 8 bits per channel: no 565 banding */
+    /* top screen: double buffered, 2D, drawn by the GPU in RGB565 (matches decoded video) */
+    gfxSetScreenFormat(GFX_TOP, GSP_RGB565_OES);
+    fmt_changed = 1;
     gfxSetDoubleBuffering(GFX_TOP, true);
     gfxSet3D(false);
     gfxSetWide(c->scr_w > TOP_W);
@@ -2267,11 +2288,11 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
         C2D_Prepare();
     }
     /* (C2D_CreateScreenTarget is always 400 wide) */
-    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH16);
+    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGB565, GPU_RB_DEPTH16);
     if (!c->target) { snprintf(err, errlen, "GPU render target allocation failed"); goto out; }
     C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
         GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
-        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
         GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
     if (C3D_TexInit(&c->stex, 512, 128, GPU_RGBA8)) {
         C3D_TexSetFilter(&c->stex, GPU_NEAREST, GPU_NEAREST);
@@ -2384,6 +2405,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
             int m = ask_minute((int)shown_pts / 60, (int)duration / 60);
             gfxSetWide(c->scr_w > TOP_W);   /* the keyboard applet may have reset the top screen mode */
+            c->cleared = 0;
             if (audio_tail) { tail_base = shown_pts; tail_wall = osGetTime(); }
             if (c->aidx < 0) { wall_base = shown_pts; wall0 = osGetTime(); }
             stall_t = osGetTime();          /* the clock stood still while the keyboard was open */
@@ -2756,6 +2778,7 @@ out:
         gfxSetScreenFormat(GFX_TOP, old_fmt);
         gfxSetWide(false);
         gfxSet3D(old_3d);
+        if (fmt_changed) clear_top(TOP_W);
     }
     if (err[0]) { vp_log("error: %s", err); ret = -1; }
     return ret;
