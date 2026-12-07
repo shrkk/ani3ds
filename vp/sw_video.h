@@ -74,6 +74,25 @@ static inline void sw_pad_plane_rows(uint8_t *plane, int pic_rows, int dst_rows,
         memcpy(plane + (size_t)r * dst_cols, last, (size_t)dst_cols);
 }
 
+static inline void sw_copy_plane_packed(const uint8_t *src, int src_ls,
+                                        uint8_t *dst, int pic_w, int pic_h,
+                                        int dst_w, int dst_h)
+{
+    if (pic_w == dst_w && src_ls == dst_w) {
+        memcpy(dst, src, (size_t)dst_w * pic_h);
+    } else if (pic_w == dst_w) {
+        for (int r = 0; r < pic_h; r++)
+            memcpy(dst + (size_t)r * dst_w, src + (size_t)r * src_ls, (size_t)dst_w);
+    } else {
+        for (int r = 0; r < pic_h; r++) {
+            uint8_t *row = dst + (size_t)r * dst_w;
+            memcpy(row, src + (size_t)r * src_ls, (size_t)pic_w);
+            sw_pad_plane_row(row, pic_w, dst_w);
+        }
+    }
+    sw_pad_plane_rows(dst, pic_h, dst_h, dst_w);
+}
+
 /* Pack planar YUV420P (arbitrary FFmpeg linesize) into tightly packed src_w x src_h YUV420P.
  * Edge pixels are replicated into padding so GPU bilinear filtering never bleeds black. */
 static inline void sw_pack_yuv420p(const uint8_t *y, int y_ls,
@@ -88,24 +107,10 @@ static inline void sw_pack_yuv420p(const uint8_t *y, int y_ls,
     uint8_t *dv = du + (size_t)(sw / 2) * (sh / 2);
 
     if (!g->ds2) {
-        for (int r = 0; r < ph; r++) {
-            uint8_t *row = dy + (size_t)r * sw;
-            memcpy(row, y + (size_t)r * y_ls, (size_t)pw);
-            sw_pad_plane_row(row, pw, sw);
-        }
-        sw_pad_plane_rows(dy, ph, sh, sw);
-
         int cw = pw / 2, ch = ph / 2, scw = sw / 2, sch = sh / 2;
-        for (int r = 0; r < ch; r++) {
-            uint8_t *ru = du + (size_t)r * scw;
-            uint8_t *rv = dv + (size_t)r * scw;
-            memcpy(ru, u + (size_t)r * u_ls, (size_t)cw);
-            memcpy(rv, v + (size_t)r * v_ls, (size_t)cw);
-            sw_pad_plane_row(ru, cw, scw);
-            sw_pad_plane_row(rv, cw, scw);
-        }
-        sw_pad_plane_rows(du, ch, sch, scw);
-        sw_pad_plane_rows(dv, ch, sch, scw);
+        sw_copy_plane_packed(y, y_ls, dy, pw, ph, sw, sh);
+        sw_copy_plane_packed(u, u_ls, du, cw, ch, scw, sch);
+        sw_copy_plane_packed(v, v_ls, dv, cw, ch, scw, sch);
     } else {
         for (int r = 0; r < ph; r++) {
             const uint8_t *r0 = y + (size_t)(r * 2) * y_ls;

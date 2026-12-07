@@ -104,6 +104,31 @@ static inline int ani_hls_is_h264(const char *codecs)
     return strstr(codecs, "avc1") != NULL || strstr(codecs, "avc3") != NULL;
 }
 
+static inline int ani_hls_name_height(const char *inf)
+{
+    char name[64];
+    if (!ani_hls_attr_str(inf, "NAME=", name, sizeof name) || !name[0]) return 0;
+    for (const char *p = name; *p; p++) {
+        if (*p < '0' || *p > '9') continue;
+        if (p > name && ((p[-1] >= '0' && p[-1] <= '9') ||
+                         (p[-1] >= 'a' && p[-1] <= 'z') ||
+                         (p[-1] >= 'A' && p[-1] <= 'Z')))
+            continue;
+        char *end = NULL;
+        long h = strtol(p, &end, 10);
+        if (end && end > p && (*end == 'p' || *end == 'P')) {
+            char after = end[1];
+            if (!((after >= '0' && after <= '9') ||
+                  (after >= 'a' && after <= 'z') ||
+                  (after >= 'A' && after <= 'Z')) &&
+                h >= 120 && h <= 2160)
+                return (int)h;
+        }
+        p = end && end > p ? end - 1 : p;
+    }
+    return 0;
+}
+
 static inline int ani_hls_parse_inf(const char *inf, int *wout, int *hout, int *bwout,
                                     char *audio, size_t audio_cap)
 {
@@ -115,6 +140,13 @@ static inline int ani_hls_parse_inf(const char *inf, int *wout, int *hout, int *
         sscanf(res, "%dx%d", &w, &h);
     if (w < 0) w = 0;
     if (h < 0) h = 0;
+    /* Some anime CDNs report a fake low RESOLUTION=640x360 alongside NAME="480p".
+     * Respect whichever advertised height is larger so Old 3DS avoids stealth 480p. */
+    int nh = ani_hls_name_height(inf);
+    if (nh > h) {
+        h = nh;
+        if (nh >= 480 && w > 0 && w <= 640) w = 0;
+    }
     if (wout) *wout = w;
     if (hout) *hout = h;
     if (bwout) *bwout = ani_hls_attr_int(inf, "BANDWIDTH=");

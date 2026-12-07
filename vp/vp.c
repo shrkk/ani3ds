@@ -42,7 +42,7 @@
 #define PKT_OVERHEAD 256        /* heap per queued packet besides its data: AVPacket, buffer refs, padding, node */
 #define MEM_RESERVE (16u << 20) /* heap left free while buffering: ffmpeg/hls, download rings, fragmentation */
 #define MEM_RESERVE_O3DS (14u << 20)
-#define O3DS_PKT_BUDGET (8u << 20)
+#define O3DS_PKT_BUDGET (3u << 20)
 #define MEM_MIN (4u << 20)      /* smallest buffer budget */
 #define AUD_CH 0
 
@@ -107,7 +107,6 @@ typedef struct {
     int sw_ok, sw_reset, sw_eof_sent, sw_base_skip_loop;
     AVCodecContext *vctx;
     AVFrame *vframe;
-    AVFrame *y2r_frame;
     sw_video_geom sw_geom;
     u8 *sw_yuv; size_t sw_yuv_cap;
     int y2r_ok, y2r_active, y2r_slot;
@@ -736,10 +735,7 @@ static int video_setup_sw(vp_ctx *c, int w, int h, AVStream *st)
         return -1;
     }
     c->vframe = av_frame_alloc();
-    c->y2r_frame = av_frame_alloc();
-    if (!c->vframe || !c->y2r_frame) {
-        av_frame_free(&c->vframe);
-        av_frame_free(&c->y2r_frame);
+    if (!c->vframe) {
         avcodec_free_context(&c->vctx);
         return -1;
     }
@@ -808,7 +804,6 @@ static u8 *mvd_buf(vp_ctx *c, size_t need)
     if (need > c->mvd_in_cap) {
         if (c->vctx) avcodec_free_context(&c->vctx);
     if (c->vframe) av_frame_free(&c->vframe);
-    if (c->y2r_frame) av_frame_free(&c->y2r_frame);
     if (c->y2r_event) { svcCloseHandle(c->y2r_event); c->y2r_event = 0; }
     if (c->y2r_ok) { y2rExit(); c->y2r_ok = 0; }
     if (c->sw_yuv) linearFree(c->sw_yuv);
@@ -1244,7 +1239,6 @@ static void sw_y2r_abort(vp_ctx *c)
     if (!c->y2r_active) return;
     sw_y2r_wait_stop();
     if (c->y2r_event) svcClearEvent(c->y2r_event);
-    if (c->y2r_frame) av_frame_unref(c->y2r_frame);
     c->y2r_active = 0;
     c->y2r_slot = -1;
 }
@@ -1257,27 +1251,17 @@ static int sw_y2r_start(vp_ctx *c, const AVFrame *f, u16 *dst)
     int lines = sw_y2r_transfer_lines(sw, sh);
     if (lines <= 0) return -1;
 
-    const u8 *sy, *su, *sv;
+    /* Always stage tightly into physically contiguous linear memory with gap=0:
+     * strided DMA from __ctru_heap AVFrames stalled ~32 ms/frame on Old 3DS hardware. */
     size_t y_bytes = (size_t)sw * sh;
     size_t uv_bytes = (size_t)(sw / 2) * (sh / 2);
-    int y_gap = 0, u_gap = 0, v_gap = 0;
-    if (sw_y2r_direct_params(g, f->linesize[0], f->linesize[1], f->linesize[2],
-                             &y_gap, &u_gap, &v_gap)) {
-        sy = f->data[0];
-        su = f->data[1];
-        sv = f->data[2];
-        cache_flush_range(sy, (size_t)f->linesize[0] * sh);
-        cache_flush_range(su, (size_t)f->linesize[1] * (sh / 2));
-        cache_flush_range(sv, (size_t)f->linesize[2] * (sh / 2));
-    } else {
-        sw_pack_yuv420p(f->data[0], f->linesize[0],
-                        f->data[1], f->linesize[1],
-                        f->data[2], f->linesize[2], g, c->sw_yuv);
-        cache_flush_range(c->sw_yuv, c->sw_yuv_cap);
-        sy = c->sw_yuv;
-        su = sy + y_bytes;
-        sv = su + uv_bytes;
-    }
+    sw_pack_yuv420p(f->data[0], f->linesize[0],
+                    f->data[1], f->linesize[1],
+                    f->data[2], f->linesize[2], g, c->sw_yuv);
+    cache_flush_range(c->sw_yuv, c->sw_yuv_cap);
+    const u8 *sy = c->sw_yuv;
+    const u8 *su = sy + y_bytes;
+    const u8 *sv = su + uv_bytes;
 
     size_t dst_bytes = (size_t)sw * sh * 2;
     cache_invalidate_range(dst, dst_bytes);
@@ -1297,9 +1281,9 @@ static int sw_y2r_start(vp_ctx *c, const AVFrame *f, u16 *dst)
     p.alpha = 0xFF;
 
     if (R_FAILED(Y2RU_SetConversionParams(&p)) ||
-        R_FAILED(Y2RU_SetSendingY(sy, (u32)y_bytes, (s16)sw, (s16)y_gap)) ||
-        R_FAILED(Y2RU_SetSendingU(su, (u32)uv_bytes, (s16)(sw / 2), (s16)u_gap)) ||
-        R_FAILED(Y2RU_SetSendingV(sv, (u32)uv_bytes, (s16)(sw / 2), (s16)v_gap)) ||
+        R_FAILED(Y2RU_SetSendingY(sy, (u32)y_bytes, (s16)sw, 0)) ||
+        R_FAILED(Y2RU_SetSendingU(su, (u32)uv_bytes, (s16)(sw / 2), 0)) ||
+        R_FAILED(Y2RU_SetSendingV(sv, (u32)uv_bytes, (s16)(sw / 2), 0)) ||
         R_FAILED(Y2RU_SetReceiving(dst, (u32)dst_bytes, (s16)(sw * 2 * lines), 0)))
         return -1;
 
@@ -1335,7 +1319,6 @@ static int sw_y2r_finish(vp_ctx *c)
     u64 cp_dt = svcGetSystemTick() - w0;
     int slot = c->y2r_slot;
     double pts = c->y2r_pts;
-    av_frame_unref(c->y2r_frame);
     c->y2r_active = 0;
     c->y2r_slot = -1;
     if (R_FAILED(wr) || render_interrupted(c)) {
@@ -1371,7 +1354,6 @@ static int sw_convert_or_start(vp_ctx *c, AVFrame *f, int slot, double pts)
             c->y2r_t0 = svcGetSystemTick();
             c->y2r_slot = slot;
             c->y2r_pts = pts;
-            av_frame_move_ref(c->y2r_frame, f);
             c->y2r_active = 1;
             return 1;
         }
@@ -1423,12 +1405,9 @@ static int sw_drain_frames(vp_ctx *c)
             return 0;
         }
         if (rc == AVERROR(EAGAIN)) {
-            if (c->y2r_active) {
-                LightLock_Lock(&c->lock);
-                int rcount = c->r_count;
-                LightLock_Unlock(&c->lock);
-                if (rcount < 2 && sw_y2r_finish(c) < 0) return -1;
-            }
+            if (c->y2r_active && R_SUCCEEDED(svcWaitSynchronization(c->y2r_event, 0)) &&
+                sw_y2r_finish(c) < 0)
+                return -1;
             return 0;
         }
         if (rc < 0) {
@@ -1457,12 +1436,9 @@ static int sw_drain_frames(vp_ctx *c)
 
         state_store(&c->dphase, 5);
         int cv = sw_convert_or_start(c, c->vframe, slot, pts);
-        if (cv < 0) {
-            av_frame_unref(c->vframe);
-            return -1;
-        }
+        av_frame_unref(c->vframe);
+        if (cv < 0) return -1;
         if (cv == 0) {
-            av_frame_unref(c->vframe);
             c->nproc++;
             if (!sw_emit(c, slot, pts)) return 0;
         }
@@ -1473,6 +1449,9 @@ static int sw_drain_frames(vp_ctx *c)
 
 static void sw_decode_packet(vp_ctx *c, AVPacket *p)
 {
+    if (c->y2r_active && R_SUCCEEDED(svcWaitSynchronization(c->y2r_event, 0)) &&
+        sw_y2r_finish(c) < 0)
+        return;
     if (c->need_key) {
         if (!(p->flags & AV_PKT_FLAG_KEY)) return;
         c->need_key = 0;
@@ -1489,7 +1468,8 @@ static void sw_decode_packet(vp_ctx *c, AVPacket *p)
     }
     if (c->catching_up) {
         double late = state_load(&c->late_ms) / 1000.0;
-        c->vctx->skip_frame = late > 0.25 ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+        c->vctx->skip_frame = (c->sw_ok && !c->n3ds) || late > 0.25
+            ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
         c->vctx->skip_loop_filter = AVDISCARD_ALL;
     } else {
         c->vctx->skip_frame = AVDISCARD_DEFAULT;
@@ -1522,9 +1502,15 @@ static void reader_thread(void *arg)
         if (state_load(&c->reader_eof)) { svcSleepThread(20000000); continue; }
         LightLock_Lock(&c->lock);
         size_t bytes = c->vq.bytes + c->aq.bytes;
+        int vcount = c->vq.count;
         int acount = c->aq.count;
         LightLock_Unlock(&c->lock);
         if (bytes > c->cap_ahead && (c->aidx < 0 || acount > 30)) { svcSleepThread(10000000); continue; }
+        if (!c->n3ds && c->sw_ok && vcount > 90 && (c->aidx < 0 || acount > 90) &&
+            bytes > (1536u << 10)) {
+            svcSleepThread(25000000);
+            continue;
+        }
         /* the budget is an estimate: also stop reading if the heap itself gets low */
         if (++c->nread % 128 == 0 || c->low_heap) c->low_heap = heap_free() < (c->n3ds ? (6u << 20) : (4u << 20));
         if (c->low_heap && bytes > (2u << 20)) { svcSleepThread(50000000); continue; }
@@ -1678,8 +1664,10 @@ static void decoder_thread(void *arg)
                  * leave out frames no other frame refers to until the picture has caught up */
                 if (p && !state_load(&c->key_wait)) {
                     double late = state_load(&c->late_ms) / 1000.0;
-                    if (late > 0.10) c->catching_up = 1;
-                    else if (late < 0.03) c->catching_up = 0;
+                    double on_thresh = (c->sw_ok && !c->n3ds) ? 0.04 : 0.10;
+                    double off_thresh = (c->sw_ok && !c->n3ds) ? 0.015 : 0.03;
+                    if (late > on_thresh) c->catching_up = 1;
+                    else if (late < off_thresh) c->catching_up = 0;
                     if (late > ((c->sw_ok && !c->n3ds) ? 0.6 : 1.0) && !c->need_key) p = catch_up_to_keyframe(c, p);
                     if (c->catching_up && !c->need_key && pkt_disposable(c, p)) {
                         c->n_skipped_dec++;
@@ -2696,7 +2684,6 @@ out:
     }
     if (c->vctx) avcodec_free_context(&c->vctx);
     if (c->vframe) av_frame_free(&c->vframe);
-    if (c->y2r_frame) av_frame_free(&c->y2r_frame);
     if (c->y2r_event) { svcCloseHandle(c->y2r_event); c->y2r_event = 0; }
     if (c->y2r_ok) { y2rExit(); c->y2r_ok = 0; }
     if (c->sw_yuv) linearFree(c->sw_yuv);

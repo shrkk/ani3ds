@@ -119,6 +119,18 @@ static void test_pack_and_c_fallback(void)
     assert(pv[0] == 200 && pv[4] == 196 && pv[7] == 196);
     free(packed);
 
+    /* Fast path when pic == src and linesize == dst_w (tightly contiguous) */
+    sw_video_geom gc;
+    assert(sw_video_compute_geom(16, 8, 0, &gc) == 0);
+    uint8_t cy[16 * 8], cu[8 * 4], cv[8 * 4], cp[16 * 8 * 3 / 2];
+    for (int i = 0; i < 16 * 8; i++) cy[i] = (uint8_t)i;
+    memset(cu, 77, sizeof cu);
+    memset(cv, 199, sizeof cv);
+    sw_pack_yuv420p(cy, 16, cu, 8, cv, 8, &gc, cp);
+    assert(memcmp(cp, cy, sizeof cy) == 0);
+    assert(memcmp(cp + sizeof cy, cu, sizeof cu) == 0);
+    assert(memcmp(cp + sizeof cy + sizeof cu, cv, sizeof cv) == 0);
+
     /* Test 2x downsample packing (1152x480 -> 576x240) */
     sw_video_geom gd;
     assert(sw_video_compute_geom(1152, 480, 0, &gd) == 0);

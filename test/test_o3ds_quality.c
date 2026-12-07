@@ -30,6 +30,10 @@ char *net_get2_final_on(CURL *worker, const char *url, const char *referer, cons
         master = "#EXTM3U\n"
                  "#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS=\"hvc1.1.6.L93.B0\",RESOLUTION=640x360\n360_hevc.m3u8\n"
                  "#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS=\"avc1.42E01E\",RESOLUTION=854x480\n480.m3u8\n";
+    } else if (strstr(url, "fake360_real480")) {
+        master = "#EXTM3U\n"
+                 "#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,CODECS=\"avc1.4d401f,mp4a.40.2\",NAME=\"1080p\"\n1080.m3u8\n"
+                 "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\",NAME=\"480p\"\n480_fake.m3u8\n";
     } else if (strstr(url, "mod16")) {
         master = "#EXTM3U\n"
                  "#EXT-X-STREAM-INF:BANDWIDTH=700000,CODECS=\"avc1.42E01E\",RESOLUTION=640x368\n368.m3u8\n"
@@ -208,6 +212,23 @@ int main(void)
     assert(requests == before + 1);
     assert(dup[0].height == 480);
     ani_sources_free(dup, 2);
+
+    /* 6. Lying NAME="480p" with RESOLUTION=640x360 is skipped on 360p so real 360p wins */
+    const char *inf_lie = "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,"
+                          "CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"aac\",NAME=\"480p\"";
+    assert(ani_hls_parse_inf(inf_lie, &w, &h, &bw, audio, sizeof audio) == 1);
+    assert(h == 480 && w == 0 && bw == 800000);
+    source_t *lie = calloc(2, sizeof *lie);
+    assert(lie);
+    strcpy(lie[0].track, "ssub"); lie[0].subs_match = lie[0].hls = 1;
+    strcpy(lie[0].provider, "bee");
+    strcpy(lie[0].url, "https://example.invalid/fake360_real480.m3u8");
+    strcpy(lie[1].track, "ssub"); lie[1].subs_match = lie[1].hls = 1;
+    strcpy(lie[1].provider, "vid");
+    strcpy(lie[1].url, "https://example.invalid/multi360.m3u8");
+    assert(ani_pick(lie, 2, 360, err, sizeof err) == 1);
+    assert(lie[0].height == -1 && lie[1].height == 360);
+    ani_sources_free(lie, 2);
 
     curl_global_cleanup();
     puts("old 3ds quality tiers, mod-16 slack, and fallback retry: PASS");
