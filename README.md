@@ -14,6 +14,8 @@ Captured from `ani3ds.3dsx` running in Old 3DS mode (`Azahar`):
 | :---: | :---: |
 | ![Live HLS playback with subtitles on Old 3DS](docs/screen-playback.png) | ![Settings screen with Old 3DS quality options](docs/screen-settings.png) |
 
+▶ **[Watch live Old 3DS playback recording (MP4)](docs/demo-playback.mp4)**
+
 ## Supported Consoles
 
 | Model | Video Decoder | Quality Options | Wide 800px Mode |
