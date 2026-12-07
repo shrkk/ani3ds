@@ -98,20 +98,28 @@ static inline void hls_pairs_reset(hls_pair_table_t *t)
     t->write_idx = 0;
 }
 
+static inline char *hls_strdup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
 static inline void hls_pairs_put(hls_pair_table_t *t, const char *cur, const char *next)
 {
     if (!t || !cur || !cur[0] || !next || !next[0] || !strcmp(cur, next)) return;
     for (size_t i = 0; i < HLS_PAIR_MAX; i++) {
         if (t->entries[i].cur && !strcmp(t->entries[i].cur, cur)) {
-            char *nn = strdup(next);
+            char *nn = hls_strdup(next);
             if (!nn) return;
             free(t->entries[i].next);
             t->entries[i].next = nn;
             return;
         }
     }
-    char *nc = strdup(cur);
-    char *nn = strdup(next);
+    char *nc = hls_strdup(cur);
+    char *nn = hls_strdup(next);
     if (!nc || !nn) {
         free(nc);
         free(nn);
