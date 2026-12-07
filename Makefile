@@ -84,6 +84,8 @@ linux-test:
 	$(OUT)/cabac-armv6k-refill-test
 	gcc -O1 -g -Wall -Wextra -Isrc -o $(OUT)/gpu-ui-opt-test test/test_gpu_ui_opt.c -lm
 	$(OUT)/gpu-ui-opt-test
+	gcc -O1 -g -Wall -Wextra -Ivp -o $(OUT)/hls-prefetch-test test/test_hls_prefetch.c
+	$(OUT)/hls-prefetch-test
 
 clean:
 	rm -rf $(OUT)

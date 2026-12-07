@@ -14,6 +14,7 @@
 #include "vp.h"
 #include "net_retry.h"
 #include "http_range.h"
+#include "hls_prefetch.h"
 #include "thread_cfg.h"
 
 #define RING_SIZE_N3DS (1536 * 1024)
@@ -38,6 +39,9 @@ typedef struct {
     int n3ds;
     int err;
     char errbuf[CURL_ERROR_SIZE];
+    char *pl_buf;
+    size_t pl_len, pl_cap;
+    int pl_checked;
 } vstream;
 
 volatile int vp_net_abort;        /* set by the player to unblock everything */
@@ -46,47 +50,132 @@ char vp_origin[256];
 static s32 g_net_prio = 0x30;
 vp_net_stats_t vp_net_stats;
 
-/* A completed handle keeps its private live connections. Ownership moves only
- * after curl_easy_perform returns and every callback is finished. Active video
- * and audio requests always have separate handles. */
-#define IDLE_MAX 4
-static CURL *g_idle[IDLE_MAX];
+/* Host-keyed idle CURL handle pool + shared DNS/TLS session cache + 2-slot HLS
+ * next-segment prefetch cache so rotating CDN hostnames warm in the background. */
+#define IDLE_MAX 8
+#define PREFETCH_MAX 2
+#define PL_MAX_BYTES (128 * 1024)
+typedef struct {
+    CURL *e;
+    char host[128];
+} idle_handle_t;
+static idle_handle_t g_idle[IDLE_MAX];
 static int g_idle_n, g_pool_active;
+static vstream *g_pre[PREFETCH_MAX];
+static hls_pair_table_t *g_pairs;
+static CURLSH *g_share;
 static LightLock g_pool_lock;
+static LightLock g_share_locks[CURL_LOCK_DATA_LAST];
+
+static void share_lock_cb(CURL *handle, curl_lock_data data, curl_lock_access access, void *user)
+{
+    (void)handle; (void)access; (void)user;
+    if (data >= 0 && data < CURL_LOCK_DATA_LAST) LightLock_Lock(&g_share_locks[data]);
+}
+
+static void share_unlock_cb(CURL *handle, curl_lock_data data, void *user)
+{
+    (void)handle; (void)user;
+    if (data >= 0 && data < CURL_LOCK_DATA_LAST) LightLock_Unlock(&g_share_locks[data]);
+}
 
 void vp_net_pool_begin(void)
 {
     LightLock_Init(&g_pool_lock);
+    for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) LightLock_Init(&g_share_locks[i]);
+    memset(g_idle, 0, sizeof g_idle);
+    memset(g_pre, 0, sizeof g_pre);
     g_idle_n = 0;
+    g_pairs = calloc(1, sizeof *g_pairs);
+    g_share = curl_share_init();
+    if (g_share) {
+        curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, share_lock_cb);
+        curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, share_unlock_cb);
+        curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+        curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    }
     g_pool_active = 1;
+}
+
+static void stop_request(vstream *s);
+
+static void free_vstream(vstream *s)
+{
+    if (!s) return;
+    stop_request(s);
+    free(s->pl_buf);
+    free(s->ring);
+    free(s->url);
+    free(s);
 }
 
 void vp_net_pool_end(void)
 {
+    vstream *pre[PREFETCH_MAX];
+    idle_handle_t idle[IDLE_MAX];
+    hls_pair_table_t *pairs = NULL;
+    int idle_n = 0;
+
     LightLock_Lock(&g_pool_lock);
     g_pool_active = 0;
-    for (int i = 0; i < g_idle_n; i++) curl_easy_cleanup(g_idle[i]);
+    for (int i = 0; i < PREFETCH_MAX; i++) { pre[i] = g_pre[i]; g_pre[i] = NULL; }
+    idle_n = g_idle_n;
+    for (int i = 0; i < idle_n; i++) idle[i] = g_idle[i];
     g_idle_n = 0;
+    pairs = g_pairs;
+    g_pairs = NULL;
     LightLock_Unlock(&g_pool_lock);
+
+    for (int i = 0; i < PREFETCH_MAX; i++) free_vstream(pre[i]);
+    for (int i = 0; i < idle_n; i++) curl_easy_cleanup(idle[i].e);
+    if (pairs) { hls_pairs_reset(pairs); free(pairs); }
+    if (g_share) { curl_share_cleanup(g_share); g_share = NULL; }
 }
 
-static CURL *take_handle(void)
+static CURL *take_handle(const char *url)
 {
+    char host[128];
+    hls_url_host(url, host, sizeof host);
+    CURL *e = NULL;
     LightLock_Lock(&g_pool_lock);
-    CURL *e = g_idle_n ? g_idle[--g_idle_n] : NULL;
+    if (g_idle_n > 0) {
+        int pick = -1;
+        for (int i = g_idle_n - 1; i >= 0; i--) {
+            if (!strcmp(g_idle[i].host, host)) { pick = i; break; }
+        }
+        if (pick >= 0) {
+            e = g_idle[pick].e;
+            for (int i = pick + 1; i < g_idle_n; i++) g_idle[i - 1] = g_idle[i];
+            g_idle_n--;
+        }
+    }
     LightLock_Unlock(&g_pool_lock);
     return e ? e : curl_easy_init();
 }
 
-static void release_handle(CURL *e, int healthy)
+static void release_handle(CURL *e, const char *url, int healthy)
 {
-    curl_easy_reset(e);   /* detach callbacks, headers, Range and stack pointers */
+    curl_easy_reset(e);   /* detach callbacks, headers, share, Range and stack pointers */
+    char host[128];
+    hls_url_host(url, host, sizeof host);
+    CURL *evict = NULL;
     LightLock_Lock(&g_pool_lock);
-    if (healthy && g_pool_active && g_idle_n < IDLE_MAX) {
-        g_idle[g_idle_n++] = e;
-        e = NULL;
+    if (healthy && g_pool_active) {
+        if (g_idle_n < IDLE_MAX) {
+            g_idle[g_idle_n].e = e;
+            snprintf(g_idle[g_idle_n].host, sizeof g_idle[g_idle_n].host, "%s", host);
+            g_idle_n++;
+            e = NULL;
+        } else {
+            evict = g_idle[0].e;
+            for (int i = 1; i < IDLE_MAX; i++) g_idle[i - 1] = g_idle[i];
+            g_idle[IDLE_MAX - 1].e = e;
+            snprintf(g_idle[IDLE_MAX - 1].host, sizeof g_idle[IDLE_MAX - 1].host, "%s", host);
+            e = NULL;
+        }
     }
     LightLock_Unlock(&g_pool_lock);
+    if (evict) curl_easy_cleanup(evict);
     if (e) curl_easy_cleanup(e);
 }
 
@@ -189,7 +278,7 @@ static size_t on_header(char *d, size_t sz, size_t n, void *u)
 static void dl_thread(void *arg)
 {
     vstream *s = arg;
-    CURL *e = take_handle();
+    CURL *e = take_handle(s->url);
     if (!e) {
         LightLock_Lock(&s->lock);
         s->err = CURLE_OUT_OF_MEMORY;
@@ -200,6 +289,7 @@ static void dl_thread(void *arg)
         return;
     }
     pb_curl_prepare(e);
+    if (g_share) curl_easy_setopt(e, CURLOPT_SHARE, g_share);
     curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
 #if LIBCURL_VERSION_NUM >= 0x073600
     curl_easy_setopt(e, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
@@ -241,7 +331,7 @@ static void dl_thread(void *arg)
     int healthy = rc == CURLE_OK && (code == 200 || code == 206) &&
                   !s->stop && !s->err && !s->drop;
     LightLock_Unlock(&s->lock);
-    release_handle(e, healthy);
+    release_handle(e, s->url, healthy);
     curl_slist_free_all(hl);
     LightLock_Lock(&s->lock);
     if (!s->stop) {
@@ -325,32 +415,113 @@ static int net_pause(int ms)
 }
 #define NET_RETRY_MS 120000ULL    /* elapsed time, not number of attempts */
 
-int pbnet_open(const char *url, void **handle, int64_t *size)
+static vstream *alloc_vstream(const char *url)
 {
     vstream *s = calloc(1, sizeof *s);
-    if (!s) return -12;
+    if (!s) return NULL;
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     s->n3ds = n3ds ? 1 : 0;
     s->ring_size = s->n3ds ? RING_SIZE_N3DS : RING_SIZE_O3DS;
     s->ring = malloc(s->ring_size);
-    if (!s->ring) { free(s); return -12; }
+    if (!s->ring) { free(s); return NULL; }
     s->url = strdup(url);
-    if (!s->url) { free(s->ring); free(s); return -12; }
+    if (!s->url) { free(s->ring); free(s); return NULL; }
     s->size = -1;
     LightLock_Init(&s->lock);
     CondVar_Init(&s->cv);
+    return s;
+}
+
+static vstream *take_prefetch(const char *url)
+{
+    vstream *hit = NULL;
+    LightLock_Lock(&g_pool_lock);
+    for (int i = 0; i < PREFETCH_MAX; i++) {
+        if (g_pre[i] && !strcmp(g_pre[i]->url, url)) {
+            hit = g_pre[i];
+            for (int j = i + 1; j < PREFETCH_MAX; j++) g_pre[j - 1] = g_pre[j];
+            g_pre[PREFETCH_MAX - 1] = NULL;
+            break;
+        }
+    }
+    LightLock_Unlock(&g_pool_lock);
+    return hit;
+}
+
+static void maybe_prefetch_next(const char *cur_url)
+{
+    if (!cur_url || !cur_url[0] || vp_net_should_abort()) return;
+    char next_url[2048] = "";
+    LightLock_Lock(&g_pool_lock);
+    int active = g_pool_active && g_pairs != NULL;
+    if (active) {
+        const char *nxt = hls_pairs_next(g_pairs, cur_url);
+        if (nxt) snprintf(next_url, sizeof next_url, "%s", nxt);
+        if (next_url[0]) {
+            for (int i = 0; i < PREFETCH_MAX; i++) {
+                if (g_pre[i] && !strcmp(g_pre[i]->url, next_url)) {
+                    next_url[0] = 0;
+                    break;
+                }
+            }
+        }
+    }
+    LightLock_Unlock(&g_pool_lock);
+    if (!next_url[0] || vp_net_should_abort()) return;
+
+    vstream *pre = alloc_vstream(next_url);
+    if (!pre) return;
+    if (start_request(pre, 0) < 0) { free_vstream(pre); return; }
+
+    vstream *evict = NULL;
+    LightLock_Lock(&g_pool_lock);
+    if (!g_pool_active || vp_net_should_abort()) {
+        evict = pre;
+    } else {
+        int dup = 0;
+        for (int i = 0; i < PREFETCH_MAX; i++)
+            if (g_pre[i] && !strcmp(g_pre[i]->url, next_url)) { dup = 1; break; }
+        if (dup) {
+            evict = pre;
+        } else {
+            int slot = -1;
+            for (int i = 0; i < PREFETCH_MAX; i++) if (!g_pre[i]) { slot = i; break; }
+            if (slot < 0) {
+                evict = g_pre[0];
+                for (int i = 1; i < PREFETCH_MAX; i++) g_pre[i - 1] = g_pre[i];
+                slot = PREFETCH_MAX - 1;
+            }
+            g_pre[slot] = pre;
+        }
+    }
+    LightLock_Unlock(&g_pool_lock);
+    if (evict) free_vstream(evict);
+}
+
+int pbnet_open(const char *url, void **handle, int64_t *size)
+{
     vp_net_stats.opens++;
-    u64 retry_start = osGetTime();
-    int ok = !start_request(s, 0) && !wait_headers(s);
-    /* no connection (Wi-Fi dropped for a moment): keep trying instead of failing - ffmpeg would
-     * skip the segment after a few failures, and after a longer outage end the stream */
-    for (int t = 0; !ok && net_down(s) && !vp_net_should_abort() && osGetTime() - retry_start < NET_RETRY_MS; t++) {
-        if (t == 0) vp_log("no connection (%s) - waiting for the network", s->errbuf);
-        stop_request(s);
-        if (!net_pause(1000)) break;
+    vstream *s = take_prefetch(url);
+    int ok = 0;
+    if (s) {
+        ok = !wait_headers(s);
+        if (!ok) { free_vstream(s); s = NULL; }
+    }
+    if (!s) {
+        s = alloc_vstream(url);
+        if (!s) return -12;
+        u64 retry_start = osGetTime();
         ok = !start_request(s, 0) && !wait_headers(s);
-        if (ok) vp_log("connection back after %.1f s", (osGetTime() - retry_start) / 1000.0);
+        /* no connection (Wi-Fi dropped for a moment): keep trying instead of failing - ffmpeg would
+         * skip the segment after a few failures, and after a longer outage end the stream */
+        for (int t = 0; !ok && net_down(s) && !vp_net_should_abort() && osGetTime() - retry_start < NET_RETRY_MS; t++) {
+            if (t == 0) vp_log("no connection (%s) - waiting for the network", s->errbuf);
+            stop_request(s);
+            if (!net_pause(1000)) break;
+            ok = !start_request(s, 0) && !wait_headers(s);
+            if (ok) vp_log("connection back after %.1f s", (osGetTime() - retry_start) / 1000.0);
+        }
     }
     if (!ok) {
         vp_log("open failed: %.160s (HTTP %ld, curl %d: %s)", url, s->status, s->err, s->errbuf);
@@ -358,11 +529,11 @@ int pbnet_open(const char *url, void **handle, int64_t *size)
             g_open_tls = 1;
             vp_log("TLS failure: no network-outage retries; switching server");
         }
-        stop_request(s);
-        free(s->ring); free(s->url); free(s);
+        free_vstream(s);
         return -5;
     }
     if (vp_debug) vp_log("net open %.160s -> HTTP %ld, %lld bytes", url, s->status, (long long)s->size);
+    maybe_prefetch_next(url);
     *size = s->size;
     *handle = s;
     return 0;
@@ -409,6 +580,40 @@ int pbnet_read(void *h, unsigned char *buf, int n)
     s->pos += take;
     CondVar_Broadcast(&s->cv);
     LightLock_Unlock(&s->lock);
+    if (!s->pl_checked && s->pos == (int64_t)take && take >= 7 && memcmp(buf, "#EXTM3U", 7) == 0) {
+        s->pl_checked = 1;
+        s->pl_cap = 8192;
+        s->pl_buf = malloc(s->pl_cap);
+        if (!s->pl_buf) s->pl_cap = 0;
+    } else if (!s->pl_checked && s->pos >= 7) {
+        s->pl_checked = 1;
+    }
+    if (s->pl_buf) {
+        if (s->pl_len + take + 1 > PL_MAX_BYTES) {
+            free(s->pl_buf);
+            s->pl_buf = NULL;
+            s->pl_len = s->pl_cap = 0;
+        } else {
+            if (s->pl_len + take + 1 > s->pl_cap) {
+                size_t nc = s->pl_cap * 2;
+                while (nc < s->pl_len + take + 1) nc *= 2;
+                if (nc > PL_MAX_BYTES) nc = PL_MAX_BYTES;
+                char *nb = realloc(s->pl_buf, nc);
+                if (!nb) {
+                    free(s->pl_buf);
+                    s->pl_buf = NULL;
+                    s->pl_len = s->pl_cap = 0;
+                } else {
+                    s->pl_buf = nb;
+                    s->pl_cap = nc;
+                }
+            }
+            if (s->pl_buf) {
+                memcpy(s->pl_buf + s->pl_len, buf, take);
+                s->pl_len += take;
+            }
+        }
+    }
     return (int)take;
 }
 
@@ -461,10 +666,13 @@ int64_t pbnet_seek(void *h, int64_t pos)
 void pbnet_close(void *h)
 {
     vstream *s = h;
-    stop_request(s);
-    free(s->ring);
-    free(s->url);
-    free(s);
+    if (s->pl_buf && s->pl_len > 0) {
+        s->pl_buf[s->pl_len] = 0;
+        LightLock_Lock(&g_pool_lock);
+        if (g_pairs) hls_pairs_parse(g_pairs, s->url, s->pl_buf, s->pl_len);
+        LightLock_Unlock(&g_pool_lock);
+    }
+    free_vstream(s);
 }
 
 /* fetch a small text resource completely (playlists) */

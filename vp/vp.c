@@ -1311,20 +1311,25 @@ static int sw_emit(vp_ctx *c, int slot, double pts)
     return 1;
 }
 
-static int sw_y2r_finish(vp_ctx *c)
+static int sw_y2r_finish_wait(vp_ctx *c, s64 timeout_ns)
 {
     if (!c->y2r_active) return 1;
     u64 w0 = svcGetSystemTick();
-    Result wr = svcWaitSynchronization(c->y2r_event, 200000000ULL);
+    Result wr = svcWaitSynchronization(c->y2r_event, timeout_ns);
     u64 cp_dt = svcGetSystemTick() - w0;
+    /* Note: Horizon timeout 0x09401BFE is RL_INFO (>= 0), so R_FAILED(wr) is false!
+     * For non-blocking polls (timeout_ns == 0), consume once and leave active if busy
+     * so we never double-wait on a one-shot KEvent. */
+    if (timeout_ns == 0 && (wr == 0x09401BFE || R_SUMMARY(wr) == RS_WOULDBLOCK))
+        return 1;
     int slot = c->y2r_slot;
     double pts = c->y2r_pts;
     c->y2r_active = 0;
     c->y2r_slot = -1;
-    if (R_FAILED(wr) || render_interrupted(c)) {
+    if (wr != 0 || render_interrupted(c)) {
         sw_y2r_wait_stop();
         if (render_interrupted(c)) return 0;
-        vp_log("y2r:u conversion timed out (%08lx); switching to C fallback", wr);
+        vp_log("y2r:u conversion failed (%08lx); switching to C fallback", wr);
         c->y2r_ok = 0;
         return -1;
     }
@@ -1332,6 +1337,11 @@ static int sw_y2r_finish(vp_ctx *c)
     if (cp_dt > c->cp_max) c->cp_max = cp_dt;
     c->nproc++;
     return sw_emit(c, slot, pts) ? 1 : 0;
+}
+
+static int sw_y2r_finish(vp_ctx *c)
+{
+    return sw_y2r_finish_wait(c, 200000000ULL);
 }
 
 static int sw_convert_or_start(vp_ctx *c, AVFrame *f, int slot, double pts)
@@ -1405,8 +1415,7 @@ static int sw_drain_frames(vp_ctx *c)
             return 0;
         }
         if (rc == AVERROR(EAGAIN)) {
-            if (c->y2r_active && R_SUCCEEDED(svcWaitSynchronization(c->y2r_event, 0)) &&
-                sw_y2r_finish(c) < 0)
+            if (c->y2r_active && sw_y2r_finish_wait(c, 0) < 0)
                 return -1;
             return 0;
         }
@@ -1449,8 +1458,7 @@ static int sw_drain_frames(vp_ctx *c)
 
 static void sw_decode_packet(vp_ctx *c, AVPacket *p)
 {
-    if (c->y2r_active && R_SUCCEEDED(svcWaitSynchronization(c->y2r_event, 0)) &&
-        sw_y2r_finish(c) < 0)
+    if (c->y2r_active && sw_y2r_finish_wait(c, 0) < 0)
         return;
     if (c->need_key) {
         if (!(p->flags & AV_PKT_FLAG_KEY)) return;
