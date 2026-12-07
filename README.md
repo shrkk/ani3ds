@@ -6,6 +6,12 @@ Stream anime with subtitles directly on any **Nintendo 3DS or 2DS** — no PC or
 
 Captured from `ani3ds.3dsx` running in Old 3DS mode (`Azahar`):
 
+<p align="center">
+  <img src="docs/demo-playback.gif" alt="ani3ds Old 3DS live playback" width="360" />
+  <br />
+  <a href="docs/demo-playback.mp4">Watch full-resolution 800×960 recording (MP4)</a>
+</p>
+
 | Home & Spotlight | Episode List & Overview |
 | :---: | :---: |
 | ![Home and Spotlight UI](docs/screen-home.png) | ![Anime detail and episode selector](docs/screen-anime.png) |
@@ -13,8 +19,6 @@ Captured from `ani3ds.3dsx` running in Old 3DS mode (`Azahar`):
 | Live Playback with Subtitles | Settings & Quality Presets |
 | :---: | :---: |
 | ![Live HLS playback with subtitles on Old 3DS](docs/screen-playback.png) | ![Settings screen with Old 3DS quality options](docs/screen-settings.png) |
-
-▶ **[Watch live Old 3DS playback recording (MP4)](docs/demo-playback.mp4)**
 
 ## Supported Consoles
 
