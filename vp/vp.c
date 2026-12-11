@@ -863,11 +863,11 @@ static double pts_take_min(vp_ctx *c)
 }
 
 /* marker pixels in the output corners: changed = MVD wrote a picture */
-static void mark_lines(vp_ctx *c, int flush)
+static void mark_lines(vp_ctx *c, int flush, int first_corner)
 {
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
     u16 *px[4] = { o, o + w - 1, o + (h - 1) * w, o + h * w - 1 };
-    for (int i = 0; i < 4; i++) {
+    for (int i = first_corner; i < 4; i++) {
         u32 a = (u32)px[i] & ~31u;
         if (flush) svcFlushProcessDataCache(CUR_PROCESS_HANDLE, a, 32);
         else svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, a, 32);
@@ -879,7 +879,6 @@ static void mvd_target(vp_ctx *c)
     int slot = (c->r_head + c->r_count) % c->nslot;
     LightLock_Unlock(&c->lock);
     c->mvd_out = (u8 *)c->ring[slot];
-    c->cfg.physaddr_outdata0 = osConvertVirtToPhys(c->mvd_out);
 }
 static void mvd_mark(vp_ctx *c)
 {
@@ -893,13 +892,14 @@ static void mvd_mark(vp_ctx *c)
     c->mark_value[3] = seed ^ 0xeeeeu;
     o[0] = c->mark_value[0]; o[w - 1] = c->mark_value[1];
     o[(h - 1) * w] = c->mark_value[2]; o[h * w - 1] = c->mark_value[3];
-    mark_lines(c, 1);
+    mark_lines(c, 1, 0);
 }
 static int mvd_written(void *arg, int busy)
 {
     vp_ctx *c = arg;
     u16 *o = (u16 *)c->mvd_out; int w = c->src_w, h = c->src_h;
-    mark_lines(c, 0);
+    /* While BUSY we only examine the last row. */
+    mark_lines(c, 0, busy ? 2 : 0);
     int end_left = o[(h - 1) * w] != c->mark_value[2];
     int end_right = o[h * w - 1] != c->mark_value[3];
     /* While BUSY, a write to the beginning alone can be partial. */
@@ -1399,15 +1399,6 @@ static int sw_convert_or_start(vp_ctx *c, AVFrame *f, int slot, double pts)
 static int sw_drain_frames(vp_ctx *c)
 {
     while (!render_interrupted(c)) {
-        for (;;) {
-            LightLock_Lock(&c->lock);
-            int full = c->r_count + c->y2r_active >= c->nslot - 1;
-            LightLock_Unlock(&c->lock);
-            if (!full || render_interrupted(c)) break;
-            svcSleepThread(3000000);
-        }
-        if (render_interrupted(c)) { sw_y2r_abort(c); return 0; }
-
         state_store(&c->dphase, 4);
         int rc = avcodec_receive_frame(c->vctx, c->vframe);
         if (rc == AVERROR_EOF) {
@@ -1439,9 +1430,21 @@ static int sw_drain_frames(vp_ctx *c)
             }
         }
 
-        LightLock_Lock(&c->lock);
-        int slot = (c->r_head + c->r_count) % c->nslot;
-        LightLock_Unlock(&c->lock);
+        /* Let the codec report EAGAIN or produce one frame before waiting for
+         * the display. The decoded AVFrame owns its buffers until we unref it. */
+        int slot;
+        for (;;) {
+            if (render_interrupted(c)) {
+                av_frame_unref(c->vframe);
+                return 0;
+            }
+            LightLock_Lock(&c->lock);
+            int room = c->r_count < c->nslot - 1;
+            slot = (c->r_head + c->r_count) % c->nslot;
+            LightLock_Unlock(&c->lock);
+            if (room) break;
+            svcSleepThread(3000000);
+        }
 
         state_store(&c->dphase, 5);
         int cv = sw_convert_or_start(c, c->vframe, slot, pts);
